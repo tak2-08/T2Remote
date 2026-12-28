@@ -15,7 +15,7 @@ The user interface is currently **Korean only**.
 - **Laptop layout:** a large touch screen on top, a trackpad in the middle below it (buttons above the pad), widgets on both sides
 - **Optional widgets:** CPU/GPU/RAM, clock, media and volume, shortcuts
 - **Keyboard:** opens by itself when you tap a text field on the PC; optional shortcut row
-- **Second monitor (experimental):** use the tablet as an extra screen
+- **Second monitor:** use the tablet as an extra screen
 - Zoom, monitor switching, start and stop from the notification area
 
 Not yet: sound, clipboard sync, file transfer.
@@ -33,9 +33,9 @@ Not yet: sound, clipboard sync, file transfer.
 3. In the firewall prompt, allow **private networks** only.
 4. Scan the QR code shown on the PC (or open `http://PC-IP:8480`), then enter the 6-digit PIN.
 
-## Second monitor (experimental)
+## Second monitor
 
-> This has **not been tested end to end on real hardware**, and it installs a display driver.
+Verified with an iPad (NVIDIA RTX 3070, Windows 11). This installs a virtual display driver.
 
 It uses [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver) 26.12.3 (MIT, signed). Press **서브 모니터 → 설치** in the PC window: the official release is downloaded, checked by hash and signature, and installed with administrator approval. If a monitor stays black, run `driver\uninstall-vdd.ps1` as administrator from Safe Mode.
 
