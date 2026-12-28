@@ -1,0 +1,11 @@
+/target
+/dist
+# Keys, pairings and logs never belong in the repository.
+*.pem
+*.der
+*.log
+devices*.txt
+# Downloaded driver binaries.
+/driver/files
+# Private working notes.
+DESIGN.md

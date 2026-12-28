@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="/icon-192.png">
+<link rel="stylesheet" href="/style.css">
+<title>T2Remote</title>
+</head>
+<body class="document">
+<main class="page">
+  <section class="card">
+    <h2>T2Remote</h2>
+    <p id="status">태블릿 카메라로 QR을 찍으세요. 처음 한 번만 필요해요.</p>
+    <div class="qr">{{QR}}</div>
+    <p><b>{{SETUP_URL}}</b></p>
+    <p>앱에 입력할 PIN</p>
+    <div class="digits" id="pin">······</div>
+    <div class="row">
+      <button class="pill" data-do="restart">다시 시작</button>
+      <button class="pill ghost" data-do="disconnect">연결 끊기</button>
+      <button class="pill warn" data-do="quit">종료</button>
+    </div>
+    <label class="switch">Windows 시작할 때 자동 실행 <input type="checkbox" id="auto"></label>
+    <div class="box" id="screen-box" hidden>
+      <div><b>서브 모니터</b><p id="screen-text"></p></div>
+      <button class="pill" id="screen-button"></button>
+    </div>
+    <p>창을 닫아도 T2Remote는 작업 표시줄 옆 아이콘으로 계속 켜져 있어요.</p>
+    <p>보안 연결(HTTPS)을 원하면 {{SETUP_URL}}setup</p>
+    <code>인증서 지문 {{FINGERPRINT}}</code>
+  </section>
+</main>
+<script>
+  const $ = id => document.getElementById(id);
+  const control = name => fetch('/control/' + name, { method: 'POST', headers: { 'X-T2Remote': '1' } });
+  let screen = null, busy = 0;
+
+  async function poll() {
+    try {
+      const s = await (await fetch('/state')).json();
+      $('pin').textContent = s.pin;
+      $('auto').checked = s.autostart;
+      $('status').textContent = s.connected ? '태블릿이 연결되어 있어요' : '태블릿 카메라로 QR을 찍으세요. 처음 한 번만 필요해요.';
+      screen = s.screen;
+      $('screen-box').hidden = !screen.installed && !screen.installable;
+      $('screen-text').textContent = screen.installed
+        ? '설치됨. 태블릿의 ‘화면’ 메뉴에서 켜세요.'
+        : '태블릿을 두 번째 화면으로 쓰려면 가상 모니터 드라이버가 필요해요. 설치를 누르면 공식 배포본을 GitHub에서 받아 설치합니다. 관리자 확인창이 뜨고 화면이 잠깐 깜빡일 수 있어요.';
+      $('screen-button').textContent = Date.now() < busy ? '진행 중…' : screen.installed ? '제거' : '설치';
+      $('screen-button').hidden = screen.installed && !screen.installable;
+    } catch {
+      $('status').textContent = 'T2Remote가 꺼져 있어요';
+    }
+    setTimeout(poll, 1000);
+  }
+
+  $('auto').addEventListener('change', () => control('autostart'));
+  $('screen-button').addEventListener('click', () => {
+    busy = Date.now() + 8000;
+    control(screen.installed ? 'remove-screen' : 'install-screen');
+  });
+  for (const button of document.querySelectorAll('[data-do]')) {
+    button.addEventListener('click', async () => {
+      const name = button.dataset.do;
+      await control(name);
+      if (name === 'restart') { $('status').textContent = '다시 시작하는 중…'; setTimeout(() => location.reload(), 2500); }
+      if (name === 'quit') setTimeout(() => window.close(), 700);
+    });
+  }
+  poll();
+</script>
+</body>
+</html>

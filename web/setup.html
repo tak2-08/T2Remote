@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<link rel="apple-touch-icon" href="/icon-180.png">
+<link rel="stylesheet" href="/style.css">
+<title>T2Remote 처음 설정</title>
+</head>
+<body class="document">
+<main class="page">
+  <section class="card">
+    <img class="mark" src="/icon-180.png" alt="">
+    <h2>보안 연결 설정</h2>
+    <p>선택 사항입니다. 인증서를 설치하면 통신 전체가 암호화됩니다.<br>설치 없이 쓰려면 <a href="/" style="color:var(--accent)">바로 열기</a></p>
+
+    <ol id="apple">
+      <li><b>Safari</b>로 이 페이지를 열고<br><a class="pill" href="/t2remote-ca.cer">인증서 내려받기</a><br>‘허용’을 누릅니다.</li>
+      <li>설정 → <b>일반 → VPN 및 기기 관리</b> → T2Remote 프로파일 → <b>설치</b></li>
+      <li>설정 → <b>일반 → 정보 → 인증서 신뢰 설정</b> → T2Remote CA를 <b>켭니다</b></li>
+      <li><a class="pill" href="{{APP_URL}}">T2Remote 열기</a></li>
+      <li>공유 버튼 → <b>홈 화면에 추가</b>. 홈 화면 아이콘으로 열고 PIN을 입력합니다.</li>
+    </ol>
+
+    <ol id="android" hidden>
+      <li><b>Chrome</b>으로 이 페이지를 열고<br><a class="pill" href="/t2remote-ca.cer">인증서 내려받기</a></li>
+      <li>설정에서 <b>CA 인증서</b>를 검색합니다.<br>(보통 보안 → 암호화 및 사용자 인증 정보 → 인증서 설치 → CA 인증서)</li>
+      <li>‘무시하고 설치’를 누르고 내려받은 <b>t2remote-ca.cer</b>를 고릅니다.</li>
+      <li><a class="pill" href="{{APP_URL}}">T2Remote 열기</a></li>
+      <li>Chrome 메뉴(⋮) → <b>홈 화면에 추가</b> 또는 <b>앱 설치</b>. 아이콘으로 열고 PIN을 입력합니다.</li>
+    </ol>
+
+    <div class="box"><div><b id="trust">인증서 확인 중</b><p id="trust-help">잠시만 기다려 주세요.</p></div></div>
+    <p>직접 입력하려면 <b>https://</b>까지 넣으세요<br>{{APP_URL}}</p>
+    <p>PC 창의 인증서 지문과 같은지 확인하세요.</p>
+    <code>{{FINGERPRINT}}</code>
+  </section>
+</main>
+<script>
+  const android = /Android/i.test(navigator.userAgent);
+  if (android) {
+    document.getElementById('apple').hidden = true;
+    document.getElementById('android').hidden = false;
+  }
+  // The request only succeeds once this device trusts the PC's certificate.
+  async function check() {
+    let trusted = true;
+    try {
+      await fetch('{{APP_URL}}ping', { mode: 'no-cors', cache: 'no-store' });
+    } catch {
+      trusted = false;
+    }
+    document.getElementById('trust').textContent = trusted ? '✓ 인증서를 신뢰합니다' : '아직 인증서를 신뢰하지 않아요';
+    document.getElementById('trust-help').textContent = trusted
+      ? '‘T2Remote 열기’를 누르세요.'
+      : android
+        ? '설정의 ‘CA 인증서 설치’를 확인해 주세요.'
+        : '설정 → 일반 → 정보 → 맨 아래 ‘인증서 신뢰 설정’에서 T2Remote CA를 켜 주세요.';
+    setTimeout(check, 3000);
+  }
+  check();
+</script>
+</body>
+</html>
