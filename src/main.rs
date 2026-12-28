@@ -1,9 +1,13 @@
 // No console window: the app lives in the notification area.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod audio;
 mod auth;
 mod certs;
+mod clipboard;
+mod crash;
 mod display;
+mod files;
 mod gate;
 mod icons;
 mod input;
@@ -107,6 +111,22 @@ fn single_instance(port: u16, wait: bool) -> Option<HANDLE> {
     None
 }
 
+/// Secret for the PC page, kept in this account's data folder.
+fn local_key(data: &std::path::Path) -> Result<String, Box<dyn Error>> {
+    let file = data.join("pc.key");
+    if let Ok(key) = std::fs::read_to_string(&file) {
+        if key.len() == 64 {
+            return Ok(key);
+        }
+    }
+    let mut bytes = [0u8; 32];
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut bytes)
+        .map_err(|_| "system random source")?;
+    let key: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    std::fs::write(&file, &key)?;
+    Ok(key)
+}
+
 fn run() -> Result<(), Box<dyn Error>> {
     env_logger::init();
     let options = options()?;
@@ -118,8 +138,11 @@ fn run() -> Result<(), Box<dyn Error>> {
     let https_port = options.port;
     let setup_port = https_port.checked_add(37).ok_or("port too high")?;
     let local_port = https_port.checked_add(38).ok_or("port too high")?;
+    std::fs::create_dir_all(&options.data)?;
+    let key = local_key(&options.data)?;
+    // The secret travels in the fragment, which the browser never sends.
     let local_url = format!(
-        "http://127.0.0.1:{local_port}/{}",
+        "http://127.0.0.1:{local_port}/{}#k={key}",
         if options.dev { "pc" } else { "" }
     );
     let Some(_instance) = single_instance(https_port, options.restarted) else {
@@ -128,8 +151,8 @@ fn run() -> Result<(), Box<dyn Error>> {
         return Ok(());
     };
 
-    std::fs::create_dir_all(&options.data)?;
     logfile::open(&options.data);
+    crash::install();
     // ring keeps the build free of CMake and NASM; aws-lc-rs would need both.
     #[allow(deprecated)]
     let provider = rustls::crypto::ring::default_provider();
@@ -161,6 +184,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     let certs = certs::load_or_create(&options.data, ip)?;
     // A crash must not leave the virtual monitor on the desktop.
     display::reset();
+    display::tidy_forever();
 
     let app_url = format!("https://{ip}:{https_port}/");
     let plain_host = format!("{ip}:{setup_port}");
@@ -176,7 +200,12 @@ fn run() -> Result<(), Box<dyn Error>> {
     let app = Arc::new(server::App {
         auth: auth::Auth::load(options.data.join("devices.txt")),
         hub: video::Hub::start(),
-        ip,
+        sound: audio::Sound::start(),
+        files: files::Files::load(
+            &options.data,
+            std::env::var_os("USERPROFILE").map(PathBuf::from),
+            tray::downloads(),
+        ),        ip,
         plain_host,
         ca_der: certs.ca_der,
         ca_fingerprint: certs.ca_fingerprint,
@@ -184,6 +213,8 @@ fn run() -> Result<(), Box<dyn Error>> {
         setup_url,
         qr_svg,
         generation: tokio::sync::watch::channel(0).0,
+        device: std::sync::Mutex::new(String::new()),
+        local_key: key,
         connected: AtomicU64::new(0),
     });
 
@@ -232,7 +263,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     })?;
 
     logfile::line(&format!(
-        "T2Remote running at {} and {app_url} (PC page {local_url})",
+        "T2Remote running at {} and {app_url} (PC page on port {local_port})",
         app.setup_url
     ));
     // The QR/PIN window only opens by itself until a first tablet is paired;

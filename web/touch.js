@@ -22,7 +22,7 @@ window.Touch = (() => {
   let trackpad = pref.get('mode', 'touch') === 'trackpad';
   let split = Number(pref.get('split', '0')) || 0;
   // Widgets and the key row are all opt-in; key groups start complete.
-  const DEFAULTS = { menubar: false, stats: false, clock: false, media: false, shortcuts: false, keyrow: false,
+  const DEFAULTS = { clip: true, menubar: false, stats: false, clock: false, media: false, shortcuts: false, keyrow: false,
     'keys-mod': true, 'keys-arrow': true, 'keys-edit': true, 'keys-nav': true };
   const option = name => pref.get(`opt-${name}`, DEFAULTS[name] ? '1' : '0') === '1';
   const WIDGETS = { stats: 'stats', clock: 'w-clock', media: 'w-media', shortcuts: 'w-shortcuts' };
@@ -466,7 +466,7 @@ window.Touch = (() => {
   // ---- Toolbar and menus ------------------------------------------------
 
   // Buttons must not take focus away from the text field.
-  for (const el of [bar, keys, extras, monitorMenu, settings, $('widgets-left'), $('widgets-right'), deck]) {
+  for (const el of [bar, keys, extras, monitorMenu, settings, $('widgets-left'), $('widgets-right'), deck, $('toast')]) {
     el.addEventListener('mousedown', e => e.preventDefault());
   }
 

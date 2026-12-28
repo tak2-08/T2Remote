@@ -22,9 +22,15 @@
       <button class="pill warn" data-do="quit">종료</button>
     </div>
     <label class="switch">Windows 시작할 때 자동 실행 <input type="checkbox" id="auto"></label>
+    <div class="box share">
+      <div><b>파일 공유 폴더</b><p>태블릿의 ‘파일’에서 보이는 폴더예요. 태블릿에서 열 때만 접근할 수 있어요.</p></div>
+      <ul id="folders"></ul>
+      <button class="pill ghost" id="add-folder">폴더 추가</button>
+    </div>
+    <label class="switch">내 사용자 폴더 전체도 공유 <input type="checkbox" id="share-home"></label>
     <div class="box" id="screen-box" hidden>
       <div><b>서브 모니터</b><p id="screen-text"></p></div>
-      <button class="pill" id="screen-button"></button>
+      <span class="row"><button class="pill ghost" id="screen-again" hidden>다시 설치</button><button class="pill" id="screen-button"></button></span>
     </div>
     <p>창을 닫아도 T2Remote는 작업 표시줄 옆 아이콘으로 계속 켜져 있어요.</p>
     <p>보안 연결(HTTPS)을 원하면 {{SETUP_URL}}setup</p>
@@ -33,14 +39,24 @@
 </main>
 <script>
   const $ = id => document.getElementById(id);
-  const control = name => fetch('/control/' + name, { method: 'POST', headers: { 'X-T2Remote': '1' } });
+  const key = /k=([0-9a-f]+)/.exec(location.hash)?.[1] ?? '';
+  const control = name => fetch('/control/' + name, { method: 'POST', headers: { 'X-T2Key': key } });
   let screen = null, busy = 0;
 
   async function poll() {
     try {
-      const s = await (await fetch('/state')).json();
+      const response = await fetch('/state', { headers: { 'X-T2Key': key }, cache: 'no-store' });
+      if (response.status === 403) {
+        $('status').textContent = '작업 표시줄의 T2Remote 아이콘을 눌러 창을 다시 열어 주세요.';
+        $('pin').textContent = '······';
+        setTimeout(poll, 2000);
+        return;
+      }
+      const s = await response.json();
       $('pin').textContent = s.pin;
       $('auto').checked = s.autostart;
+      $('share-home').checked = s.share.home;
+      showFolders(s.share.folders);
       $('status').textContent = s.connected ? '태블릿이 연결되어 있어요' : '태블릿 카메라로 QR을 찍으세요. 처음 한 번만 필요해요.';
       screen = s.screen;
       $('screen-box').hidden = !screen.installed && !screen.installable;
@@ -49,17 +65,37 @@
         : '태블릿을 두 번째 화면으로 쓰려면 가상 모니터 드라이버가 필요해요. 설치를 누르면 공식 배포본을 GitHub에서 받아 설치합니다. 관리자 확인창이 뜨고 화면이 잠깐 깜빡일 수 있어요.';
       $('screen-button').textContent = Date.now() < busy ? '진행 중…' : screen.installed ? '제거' : '설치';
       $('screen-button').hidden = screen.installed && !screen.installable;
+      $('screen-again').hidden = !screen.installed || !screen.installable;
     } catch {
       $('status').textContent = 'T2Remote가 꺼져 있어요';
     }
     setTimeout(poll, 1000);
   }
 
+  let shown = '';
+  function showFolders(folders) {
+    if (JSON.stringify(folders) === shown) return;
+    shown = JSON.stringify(folders);
+    $('folders').replaceChildren(...folders.map((folder, i) => {
+      const li = document.createElement('li');
+      const name = document.createElement('span');
+      name.textContent = folder;
+      const remove = document.createElement('button');
+      remove.textContent = '빼기';
+      remove.addEventListener('click', () => control('unshare-' + i));
+      li.append(name, remove);
+      return li;
+    }));
+  }
+
+  $('add-folder').addEventListener('click', () => control('share-folder'));
+  $('share-home').addEventListener('change', () => control('share-home'));
   $('auto').addEventListener('change', () => control('autostart'));
   $('screen-button').addEventListener('click', () => {
     busy = Date.now() + 8000;
     control(screen.installed ? 'remove-screen' : 'install-screen');
   });
+  $('screen-again').addEventListener('click', () => { busy = Date.now() + 8000; control('install-screen'); });
   for (const button of document.querySelectorAll('[data-do]')) {
     button.addEventListener('click', async () => {
       const name = button.dataset.do;

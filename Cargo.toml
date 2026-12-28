@@ -1,6 +1,6 @@
 [package]
 name = "t2remote"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 description = "T2Remote - control your Windows PC from a tablet on the same network"
@@ -12,6 +12,7 @@ axum = { version = "0.8", features = ["ws"] }
 axum-server = { version = "0.9", features = ["tls-rustls-no-provider"] }
 bytes = "1"
 env_logger = "0.11"
+futures-util = "0.3"
 png = "0.17"
 qrcode = { version = "0.15", default-features = false, features = ["svg"] }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
@@ -20,7 +21,9 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 time = "0.3"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "net", "signal"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "net", "signal", "fs", "io-util"] }
+tokio-util = { version = "0.7", features = ["io"] }
+unsafe-libopus = "0.2"
 webrtc = "0.17"
 
 [dependencies.windows]
@@ -32,6 +35,8 @@ features = [
     "Graphics_DirectX_Direct3D11",
     "Win32_Foundation",
     "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_Media_Audio",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Dxgi",
@@ -40,13 +45,18 @@ features = [
     "Win32_Media_MediaFoundation",
     "Win32_Media_DirectShow",
     "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
     "Win32_System_Ole",
     "Win32_System_Variant",
     "Win32_System_WinRT",
     "Win32_System_WinRT_Direct3D11",
     "Win32_System_WinRT_Graphics_Capture",
     "Win32_UI_Accessibility",
+    "Win32_System_DataExchange",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Kernel",
     "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
     "Win32_System_Performance",
     "Win32_System_Power",
     "Win32_System_SystemInformation",

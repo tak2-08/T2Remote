@@ -2,15 +2,16 @@
 
 use std::{
     error::Error,
-    net::{IpAddr, Ipv4Addr},
+    net::IpAddr,
     sync::{atomic::Ordering, Arc},
 };
 
+use serde_json::json;
 use tokio::sync::{broadcast::error::RecvError, mpsc, watch};
 use webrtc::{
     api::{
         interceptor_registry::register_default_interceptors,
-        media_engine::{MediaEngine, MIME_TYPE_H264},
+        media_engine::{MediaEngine, MIME_TYPE_H264, MIME_TYPE_OPUS},
         setting_engine::SettingEngine,
         APIBuilder,
     },
@@ -28,7 +29,7 @@ use webrtc::{
     track::track_local::{track_local_static_sample::TrackLocalStaticSample, TrackLocal},
 };
 
-use crate::{display, input, video::Hub};
+use crate::{audio, clipboard, display, files, input, server::App, video::Hub};
 
 /// Keeps the viewer count correct however the streaming task ends.
 struct Viewer(Arc<Hub>);
@@ -39,12 +40,38 @@ impl Drop for Viewer {
     }
 }
 
+/// Keeps the listener count correct however the sound task ends.
+struct Listener(Arc<audio::Sound>);
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        self.0.listeners.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Text from the PC's clipboard, in pieces that fit a data channel message.
+fn pieces(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let total = chars.len().div_ceil(8000).max(1);
+    chars
+        .chunks(8000)
+        .enumerate()
+        .map(|(i, part)| {
+            let part: String = part.iter().collect();
+            json!({"t": "clip", "i": i, "n": total, "text": part}).to_string()
+        })
+        .collect()
+}
+
 pub async fn answer(
-    hub: Arc<Hub>,
+    app: Arc<App>,
     offer: String,
-    lan_ip: Ipv4Addr,
     mut stop: watch::Receiver<u64>,
 ) -> Result<(Arc<RTCPeerConnection>, String), Box<dyn Error + Send + Sync>> {
+    let hub = app.hub.clone();
+    let lan_ip = app.ip;
+    // Older pages ask for the picture only.
+    let wants_sound = offer.contains("m=audio");
     // The generation this viewer was admitted with identifies its session.
     let session = *stop.borrow();
     display::session_started();
@@ -79,10 +106,34 @@ pub async fn answer(
         "t2remote".to_owned(),
     ));
 
+    let data_app = app.clone();
+    let clip_stop = stop.clone();
     pc.on_data_channel(Box::new(move |channel| {
         let (reply, mut replies) = mpsc::unbounded_channel::<String>();
         // Weak: the channel owns the handler that owns `reply`.
         let weak = Arc::downgrade(&channel);
+        let mut copied = clipboard::subscribe();
+        let clip_reply = reply.clone();
+        let mut ended = clip_stop.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    text = copied.recv() => match text {
+                        Ok(text) => {
+                            if pieces(&text).into_iter().any(|p| clip_reply.send(p).is_err()) {
+                                break;
+                            }
+                        }
+                        Err(RecvError::Lagged(_)) => {}
+                        Err(RecvError::Closed) => break,
+                    },
+                    // Replaced or disconnected: no more clipboard for this viewer.
+                    _ = ended.changed() => break,
+                    () = clip_reply.closed() => break,
+                }
+            }
+        });
+        let app = data_app.clone();
         tokio::spawn(async move {
             while let Some(text) = replies.recv().await {
                 let Some(channel) = weak.upgrade() else { break };
@@ -92,7 +143,20 @@ pub async fn answer(
             }
         });
         channel.on_message(Box::new(move |message| {
-            input::handle(&message.data, &reply, session);
+            let asks_for_files = serde_json::from_slice::<serde_json::Value>(&message.data)
+                .is_ok_and(|m| m["t"] == "files");
+            // Messages still arriving after a disconnect must get nothing.
+            if asks_for_files && *app.generation.borrow() == session {
+                let answer = json!({
+                    "t": "files",
+                    "token": app.files.issue(),
+                    "now": files::unix_now(),
+                    "roots": app.files.root_names(),
+                });
+                let _ = reply.send(answer.to_string());
+            } else if !asks_for_files {
+                input::handle(&message.data, &reply, session);
+            }
             Box::pin(async {})
         }));
         channel.on_close(Box::new(|| {
@@ -113,6 +177,25 @@ pub async fn answer(
     let sender = pc
         .add_track(track.clone() as Arc<dyn TrackLocal + Send + Sync>)
         .await?;
+    let sound_track = Arc::new(TrackLocalStaticSample::new(
+        RTCRtpCodecCapability {
+            mime_type: MIME_TYPE_OPUS.to_owned(),
+            clock_rate: 48000,
+            channels: 2,
+            sdp_fmtp_line: "minptime=10;useinbandfec=1".to_owned(),
+            ..Default::default()
+        },
+        "sound".to_owned(),
+        // The same stream as the picture, so the browser keeps them in sync.
+        "t2remote".to_owned(),
+    ));
+    if wants_sound {
+        let sound_sender = pc
+            .add_track(sound_track.clone() as Arc<dyn TrackLocal + Send + Sync>)
+            .await?;
+        // Feedback has to be read for the sender to keep working.
+        tokio::spawn(async move { while sound_sender.read_rtcp().await.is_ok() {} });
+    }
     pc.set_remote_description(RTCSessionDescription::offer(offer)?)
         .await?;
     let answer = pc.create_answer(None).await?;
@@ -137,6 +220,45 @@ pub async fn answer(
             }
         }
     });
+
+    if wants_sound {
+        let sound = app.sound.clone();
+        let mut state = state_rx.clone();
+        let mut ended = stop.clone();
+        tokio::spawn(async move {
+            let connected = state
+                .wait_for(|s| *s != RTCPeerConnectionState::New && *s != RTCPeerConnectionState::Connecting)
+                .await
+                .is_ok_and(|s| *s == RTCPeerConnectionState::Connected);
+            if !connected {
+                return;
+            }
+            let mut packets = sound.packets.subscribe();
+            sound.listeners.fetch_add(1, Ordering::SeqCst);
+            let _listener = Listener(sound.clone());
+            loop {
+                tokio::select! {
+                    packet = packets.recv() => match packet {
+                        Ok(data) => {
+                            let sample = Sample { data, duration: audio::PACKET, ..Default::default() };
+                            if sound_track.write_sample(&sample).await.is_err() { break; }
+                        }
+                        Err(RecvError::Lagged(_)) => {}
+                        Err(RecvError::Closed) => break,
+                    },
+                    changed = state.changed() => {
+                        if changed.is_err() || matches!(
+                            *state.borrow(),
+                            RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed
+                        ) {
+                            break;
+                        }
+                    }
+                    _ = ended.changed() => break,
+                }
+            }
+        });
+    }
 
     let stream_pc = pc.clone();
     tokio::spawn(async move {

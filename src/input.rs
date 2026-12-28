@@ -3,7 +3,7 @@
 
 use std::{
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc, Mutex, OnceLock,
     },
     thread,
@@ -75,6 +75,12 @@ type Reply = UnboundedSender<String>;
 
 /// True while the phone holds the left button, so a lost connection can release it.
 static HELD: AtomicBool = AtomicBool::new(false);
+/// The session whose input is accepted.
+static CURRENT: AtomicU64 = AtomicU64::new(0);
+
+pub fn set_session(session: u64) {
+    CURRENT.store(session, Ordering::SeqCst);
+}
 
 #[derive(Clone, Copy)]
 struct Monitor {
@@ -135,9 +141,11 @@ fn wheel(dx: i32, dy: i32, events: &mut Vec<INPUT>) {
 
 fn send_displays(reply: &Reply) {
     let current = display::target().map(|m| m.name);
-    let list: Vec<_> = display::monitors()
+    let all = display::monitors();
+    let only_virtual = !all.iter().any(|m| m.attached && !m.virtual_screen);
+    let list: Vec<_> = all
         .into_iter()
-        .filter(|m| m.attached && !m.virtual_screen)
+        .filter(|m| m.attached && (only_virtual || !m.virtual_screen))
         .map(|m| {
             json!({
                 "id": m.name, "width": m.width, "height": m.height,
@@ -146,9 +154,7 @@ fn send_displays(reply: &Reply) {
         })
         .collect();
     let virtual_screen = display::monitors().into_iter().find(|m| m.virtual_screen);
-    let extended = virtual_screen
-        .as_ref()
-        .is_some_and(|m| m.attached && Some(&m.name) == current.as_ref());
+    let extended = display::is_extended();
     let message = json!({
         "t": "displays", "list": list,
         "virtual": virtual_screen.is_some(), "extended": extended,
@@ -428,6 +434,11 @@ pub fn handle(message: &[u8], reply: &Reply, session: u64) {
         let (tx, rx) = mpsc::channel::<(Message, Reply, u64)>();
         thread::spawn(move || {
             for (message, reply, session) in rx {
+                // Still queued when the viewer was disconnected or replaced.
+                if session != CURRENT.load(Ordering::SeqCst) {
+                    release();
+                    continue;
+                }
                 apply(message, &reply, session);
             }
         });

@@ -7,7 +7,7 @@ use std::{
     net::Ipv4Addr,
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     time::Duration,
 };
@@ -29,13 +29,15 @@ use tokio::sync::watch;
 
 use crate::{
     auth::{Auth, PairError},
-    display, icons, rtc, tray,
+    audio::Sound, auth, display, files, icons, input, rtc, tray,
     video::Hub,
 };
 
 pub struct App {
     pub auth: Auth,
     pub hub: Arc<Hub>,
+    pub sound: Arc<Sound>,
+    pub files: files::Files,
     pub ip: Ipv4Addr,
     /// `ip:port` of the plain HTTP server.
     pub plain_host: String,
@@ -46,7 +48,52 @@ pub struct App {
     pub qr_svg: String,
     /// Bumped for every new session; older sessions stop when it changes.
     pub generation: watch::Sender<u64>,
+    /// Which device the current session belongs to.
+    pub device: Mutex<String>,
+    /// Secret of the PC page, readable only by this Windows account.
+    pub local_key: String,
     pub connected: AtomicU64,
+}
+
+impl App {
+    fn bump(&self) -> u64 {
+        self.generation.send_modify(|g| *g += 1);
+        let current = *self.generation.borrow();
+        input::set_session(current);
+        current
+    }
+
+    /// A viewer takes over. File access survives only for the same device.
+    fn new_session(&self, device: &str) {
+        let mut last = self.device.lock().unwrap();
+        self.bump();
+        if *last != device {
+            self.files.revoke();
+            *last = device.to_string();
+        }
+    }
+
+    /// The PC user ends the connection: nothing of it stays usable.
+    pub fn disconnect(&self) {
+        self.bump();
+        self.files.revoke();
+        display::reset();
+    }
+}
+
+/// No page of ours may be framed by another site, or have its type guessed.
+async fn protect(request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    for (name, value) in [
+        (header::X_FRAME_OPTIONS, "DENY"),
+        (header::CONTENT_SECURITY_POLICY, "frame-ancestors 'none'"),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        (header::REFERRER_POLICY, "no-referrer"),
+    ] {
+        headers.insert(name, header::HeaderValue::from_static(value));
+    }
+    response
 }
 
 macro_rules! asset {
@@ -86,6 +133,10 @@ fn client(router: Router<Arc<App>>) -> Router<Arc<App>> {
             asset!("../web/manifest.webmanifest", "application/manifest+json"),
         )
         .route("/touch.js", asset!("../web/touch.js", "text/javascript; charset=utf-8"))
+        .route("/share.js", asset!("../web/share.js", "text/javascript; charset=utf-8"))
+        .route("/files/list", get(files::list))
+        .route("/files/get", get(files::download))
+        .route("/files/put", axum::routing::put(files::upload))
         .route("/ws", get(upgrade))
 }
 
@@ -98,6 +149,8 @@ async fn log_pages(request: Request, next: Next) -> Response {
             .get(header::USER_AGENT)
             .and_then(|h| h.to_str().ok())
             .unwrap_or("?");
+        // The sender chooses this text: keep the log small.
+        let agent: String = agent.chars().take(200).collect();
         crate::logfile::line(&format!("{} {path} {agent}", request.method()));
     }
     next.run(request).await
@@ -108,6 +161,7 @@ pub fn secure(app: Arc<App>) -> Router {
         // The setup page calls this to see whether the certificate is trusted.
         .route("/ping", get(|| async { StatusCode::NO_CONTENT }))
         .layer(middleware::from_fn(log_pages))
+        .layer(middleware::from_fn(protect))
         .with_state(app)
 }
 
@@ -119,6 +173,7 @@ pub fn plain(app: Arc<App>) -> Router {
         .route("/setup", get(setup_page))
         .route("/t2remote-ca.cer", get(ca_file))
         .layer(middleware::from_fn(log_pages))
+        .layer(middleware::from_fn(protect))
         // Only our own address: a foreign site cannot point its name at us.
         .layer(middleware::from_fn(move |request: Request, next: Next| {
             let ok = request
@@ -146,6 +201,7 @@ pub fn local(app: Arc<App>, port: u16, dev: bool) -> Router {
     router
         .route("/state", get(state))
         .route("/control/{action}", post(control))
+        .layer(middleware::from_fn(protect))
         // Rejecting foreign Host headers stops DNS-rebinding sites from reading the PIN.
         .layer(middleware::from_fn(move |request: Request, next: Next| {
             let ok = request
@@ -204,8 +260,21 @@ async fn pc_page(State(app): State<Arc<App>>) -> Html<String> {
     )
 }
 
-async fn state(State(app): State<Arc<App>>) -> Json<Value> {
+/// Loopback is shared by every account on the PC, so the page must show the
+/// secret that only this account's files hold.
+fn owner(app: &App, headers: &HeaderMap) -> bool {
+    headers
+        .get("x-t2key")
+        .is_some_and(|k| k.as_bytes() == app.local_key.as_bytes())
+}
+
+async fn state(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    if !owner(&app, &headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let share = app.files.config();
     Json(json!({
+        "share": {"folders": share.folders, "home": share.home},
         "pin": app.auth.pin(),
         "connected": app.connected.load(Ordering::SeqCst) > 0,
         "autostart": tray::autostart(),
@@ -214,15 +283,29 @@ async fn state(State(app): State<Arc<App>>) -> Json<Value> {
             "installable": tray::driver_folder().is_some(),
         },
     }))
+    .into_response()
 }
 
-/// Buttons on the PC page. Other web sites can send requests to localhost, but
-/// not with a custom header (that needs a CORS preflight we never allow).
-async fn control(Path(action): Path<String>, headers: HeaderMap) -> StatusCode {
-    if !headers.contains_key("x-t2remote") {
+/// Buttons on the PC page. The custom header also stops other web sites: it
+/// needs a CORS preflight we never allow.
+async fn control(
+    State(app): State<Arc<App>>,
+    Path(action): Path<String>,
+    headers: HeaderMap,
+) -> StatusCode {
+    if !owner(&app, &headers) {
         return StatusCode::FORBIDDEN;
     }
+    if action == "share-home" {
+        app.files.toggle_home();
+        return StatusCode::NO_CONTENT;
+    }
+    if let Some(index) = action.strip_prefix("unshare-").and_then(|n| n.parse().ok()) {
+        app.files.remove_folder(index);
+        return StatusCode::NO_CONTENT;
+    }
     let action = match action.as_str() {
+        "share-folder" => tray::Action::ShareFolder,
         "disconnect" => tray::Action::Disconnect,
         "restart" => tray::Action::Restart,
         "autostart" => tray::Action::Autostart,
@@ -285,6 +368,7 @@ async fn session(app: Arc<App>, mut socket: WebSocket) {
         return;
     }
     let mut authorized = false;
+    let mut device = String::new();
     while !authorized {
         let Ok(Some(message)) =
             tokio::time::timeout(Duration::from_secs(120), receive(&mut socket)).await
@@ -293,9 +377,11 @@ async fn session(app: Arc<App>, mut socket: WebSocket) {
         };
         let reply = match message["t"].as_str() {
             Some("auth") => {
-                authorized = message["proof"]
+                let found = message["proof"]
                     .as_str()
-                    .is_some_and(|p| app.auth.check(&nonce, p));
+                    .and_then(|p| app.auth.check(&nonce, p));
+                authorized = found.is_some();
+                device = found.unwrap_or_default();
                 if authorized {
                     json!({"t": "ready"})
                 } else {
@@ -305,12 +391,22 @@ async fn session(app: Arc<App>, mut socket: WebSocket) {
             Some("pair") => match app.auth.pair(message["pin"].as_str().unwrap_or("")) {
                 Ok(token) => {
                     authorized = true;
+                    device = auth::device_id(&token);
+                    crate::logfile::line("a new device was paired");
+                    tray::post(tray::Action::Paired);
                     json!({"t": "ready", "token": token})
                 }
                 Err(PairError::Wrong) => json!({"t": "wrong"}),
-                Err(PairError::Locked) => json!({"t": "locked"}),
-            },
-            _ => return,
+                Err(PairError::Locked(left)) => json!({"t": "locked", "seconds": left.as_secs()}),
+                Err(PairError::LockedNow(lock)) => {
+                    crate::logfile::line(&format!(
+                        "too many wrong PINs: locked for {} s",
+                        lock.as_secs()
+                    ));
+                    tray::post(tray::Action::Locked);
+                    json!({"t": "locked", "seconds": lock.as_secs()})
+                }
+            },            _ => return,
         };
         if !send(&mut socket, reply).await {
             return;
@@ -323,18 +419,17 @@ async fn session(app: Arc<App>, mut socket: WebSocket) {
     let Some(offer) = message["sdp"].as_str() else {
         return;
     };
-    app.generation.send_modify(|g| *g += 1);
+    app.new_session(&device);
     let mut stop = app.generation.subscribe();
     stop.mark_unchanged();
-    let (pc, answer) =
-        match rtc::answer(app.hub.clone(), offer.to_owned(), app.ip, stop.clone()).await {
-            Ok(v) => v,
-            Err(e) => {
-                crate::logfile::line(&format!("webrtc setup failed: {e}"));
-                send(&mut socket, json!({"t": "error"})).await;
-                return;
-            }
-        };
+    let (pc, answer) = match rtc::answer(app.clone(), offer.to_owned(), stop.clone()).await {
+        Ok(v) => v,
+        Err(e) => {
+            crate::logfile::line(&format!("webrtc setup failed: {e}"));
+            send(&mut socket, json!({"t": "error"})).await;
+            return;
+        }
+    };
     if send(&mut socket, json!({"t": "answer", "sdp": answer})).await {
         app.connected.fetch_add(1, Ordering::SeqCst);
         // The socket doubles as the session's lifetime.

@@ -96,7 +96,7 @@ body.pinned #bar {
   border-radius: 0; background: var(--bg); box-shadow: none; animation: none;
 }
 #bar > button {
-  display: flex; flex-direction: column; align-items: center; gap: 2px; width: 66px; height: 50px;
+  display: flex; flex-direction: column; align-items: center; gap: 2px; width: clamp(46px, 12.4vw, 66px); height: 50px; white-space: nowrap;
   justify-content: center; border-radius: 16px; color: var(--dim); font-size: 10.5px; font-weight: 600;
   transition: color 160ms, background 160ms, transform 160ms var(--spring);
 }
@@ -270,10 +270,10 @@ body.document { height: auto; min-height: 100%; overflow: visible; -webkit-user-
 .card h2 { font-size: 26px; font-weight: 800; letter-spacing: -0.5px; }
 .card p { color: var(--dim); }
 .card ol { align-self: stretch; list-style: none; counter-reset: step; text-align: left; border: 1px solid var(--line); border-radius: 18px; }
-.card li { counter-increment: step; padding: 16px 16px 16px 52px; position: relative; }
-.card li + li { border-top: 1px solid var(--line); }
-.card li::before { content: counter(step); position: absolute; left: 16px; top: 16px; width: 24px; height: 24px; border-radius: 50%; background: var(--surface-2); font-size: 12px; font-weight: 800; display: grid; place-items: center; }
-.card li .pill { margin-bottom: 6px; }
+.card ol li { counter-increment: step; padding: 16px 16px 16px 52px; position: relative; }
+.card ol li + li { border-top: 1px solid var(--line); }
+.card ol li::before { content: counter(step); position: absolute; left: 16px; top: 16px; width: 24px; height: 24px; border-radius: 50%; background: var(--surface-2); font-size: 12px; font-weight: 800; display: grid; place-items: center; }
+.card ol li .pill { margin-bottom: 6px; }
 .card code { font-size: 11px; word-break: break-all; color: var(--dim); }
 .qr { background: #fff; padding: 12px; border-radius: 18px; }
 .qr svg { display: block; width: 220px; height: 220px; fill: initial; stroke: none; }
@@ -283,3 +283,49 @@ body.document { height: auto; min-height: 100%; overflow: visible; -webkit-user-
 .box { align-self: stretch; border: 1px solid var(--line); border-radius: 16px; padding: 14px 16px; text-align: left; display: flex; gap: 12px; align-items: center; justify-content: space-between; }
 .box p { font-size: 12px; }
 .box .pill { padding: 8px 16px; white-space: nowrap; }
+
+/* ---- Text copied on the PC --------------------------------------------- */
+#toast {
+  position: fixed; z-index: 11; left: 50%; top: calc(env(safe-area-inset-top) + 78px); transform: translateX(-50%);
+  display: flex; align-items: center; gap: 12px; max-width: min(560px, 94vw); padding: 8px 8px 8px 16px;
+  background: var(--glass); border: 1px solid var(--line); border-radius: 999px; font-size: 13px; font-weight: 600;
+  backdrop-filter: blur(24px) saturate(1.6); -webkit-backdrop-filter: blur(24px) saturate(1.6);
+}
+#toast span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; padding: 4px 0; }
+#toast button { flex: none; background: var(--text); color: #000; font-weight: 800; border-radius: 999px; padding: 7px 16px; }
+#toast:has(button[hidden]) { padding-right: 16px; }
+
+/* ---- Files ------------------------------------------------------------- */
+#sheet {
+  position: fixed; z-index: 10; inset: 0; display: flex; flex-direction: column; background: var(--bg);
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+  animation: rise 320ms var(--spring) both;
+}
+#sheet header { display: flex; align-items: center; gap: 10px; padding: 10px 14px; border-bottom: 1px solid var(--line); }
+#sheet h2 { flex: 1; font-size: 20px; font-weight: 800; letter-spacing: -0.3px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+#sheet-back { font-size: 30px; line-height: 1; width: 40px; height: 40px; border-radius: 50%; }
+#sheet-close { font-weight: 800; padding: 8px 14px; border-radius: 999px; color: var(--accent); }
+#sheet-roots { display: flex; gap: 8px; overflow-x: auto; padding: 10px 14px; scrollbar-width: none; flex: none; }
+#sheet-roots button { flex: none; padding: 7px 16px; border-radius: 999px; border: 1px solid var(--line); font-weight: 700; font-size: 13px; }
+#sheet-roots button.on { background: var(--text); color: #000; }
+#sheet-list { flex: 1; overflow-y: auto; list-style: none; touch-action: pan-y; -webkit-overflow-scrolling: touch; overscroll-behavior: contain; }
+#sheet-list li + li { border-top: 1px solid var(--line); }
+#sheet-list li > * { display: flex; align-items: center; gap: 14px; width: 100%; padding: 13px 18px; color: inherit; text-decoration: none; text-align: left; }
+#sheet-list li > :active { background: var(--surface-2); }
+#sheet-list span { flex: 1; min-width: 0; overflow-wrap: anywhere; font-weight: 600; }
+#sheet-list small { color: var(--dim); font-variant-numeric: tabular-nums; }
+#sheet-list .empty { display: block; padding: 48px 24px; text-align: center; color: var(--dim); }
+#sheet-list i { flex: none; width: 26px; height: 20px; border-radius: 4px; }
+#sheet-list i.folder { background: var(--accent); position: relative; margin-top: 3px; }
+#sheet-list i.folder::before { content: ''; position: absolute; left: 0; top: -3px; width: 11px; height: 5px; border-radius: 3px 3px 0 0; background: var(--accent); }
+#sheet-list i.file { width: 20px; height: 26px; margin: 0 3px; border: 1.5px solid var(--dim); }
+#sheet footer { display: flex; flex-direction: column; align-items: center; gap: 10px; padding: 12px 16px 14px; border-top: 1px solid var(--line); }
+#sheet-progress { position: relative; width: min(520px, 100%); height: 26px; border-radius: 26px; background: var(--surface-2); overflow: hidden; }
+#sheet-progress i { position: absolute; inset: 0 auto 0 0; width: 0; background: var(--accent); transition: width 200ms; }
+#sheet-progress span { position: relative; display: block; text-align: center; font-size: 12px; font-weight: 800; line-height: 26px; }
+.box.share { flex-direction: column; align-items: stretch; }
+.box.share ul { list-style: none; display: flex; flex-direction: column; gap: 6px; }
+.box.share li { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 13px; }
+.box.share li span { overflow-wrap: anywhere; }
+.box.share li button { flex: none; color: var(--dim); font-weight: 700; }
+.box.share > .pill { align-self: center; }

@@ -1,41 +1,73 @@
 # Installs the Virtual Display Driver (https://github.com/VirtualDrivers/Virtual-Display-Driver, MIT)
-# that T2Remote's "second monitor" mode uses. Run elevated.
-#   -Driver : optional folder with MttVDD.inf / .cat / .dll / vdd_settings.xml. When the files
-#             are not there, the official "Driver Only" release is downloaded and checked.
-param(
-    [string]$Driver,
-    [string]$Log
-)
-if (-not $Log) { $Log = Join-Path $PSScriptRoot 'install-vdd.log' }
+# that T2Remote's "second monitor" mode uses. Needs administrator rights.
+#
+# Nothing from a folder that a normal user can change is used: the driver is a
+# pinned release checked by hash, unpacked where only administrators can write,
+# and the settings folder it reads is closed to other users.
 $ErrorActionPreference = 'Stop'
-Start-Transcript -Path $Log -Force | Out-Null
+$env:PSModulePath = "$PSHOME\Modules;$([Environment]::GetFolderPath('ProgramFiles'))\WindowsPowerShell\Modules"
+$windows = [Environment]::GetFolderPath('Windows')
+$system = [Environment]::SystemDirectory
+$icacls = "$system\icacls.exe"
+$work = Join-Path $windows "Temp\t2remote-vdd-$([guid]::NewGuid())"
+$settings = "$(Split-Path $windows -Qualifier)\VirtualDisplayDriver"
+$code = 1
+
+function Test-Link([string]$path) {
+    $item = Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+    $item -and ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)
+}
+
 try {
-    if (-not $Driver -or -not (Test-Path (Join-Path $Driver 'MttVDD.inf'))) {
-        # A pinned release, verified by hash, unpacked where only administrators can write.
-        $url = 'https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/download/26.12.3/VirtualDisplayDriver-x64.Driver.Only.zip'
-        $sha256 = '9238068C6288E05445381E7BFB111D71E1A554D44F5F9293D5156D181C83C066'
-        $work = Join-Path $env:SystemRoot "Temp\t2remote-vdd-$([guid]::NewGuid())"
-        New-Item -ItemType Directory $work | Out-Null
-        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-        $ProgressPreference = 'SilentlyContinue'
-        Invoke-WebRequest -UseBasicParsing $url -OutFile "$work\vdd.zip"
-        $actual = (Get-FileHash "$work\vdd.zip" -Algorithm SHA256).Hash
-        if ($actual -ne $sha256) { throw "downloaded driver does not match the expected hash: $actual" }
-        Expand-Archive "$work\vdd.zip" "$work\files"
-        $Driver = Split-Path (Get-ChildItem "$work\files" -Recurse -Filter MttVDD.inf | Select-Object -First 1).FullName
+    New-Item -ItemType Directory $work | Out-Null
+    & $icacls $work /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' /q | Out-Null
+    $env:TEMP = $work
+    $env:TMP = $work
+
+    # The settings folder the driver reads. By default any signed-in user could
+    # change it, or replace it with a link that redirects an administrator's write.
+    if (Test-Link $settings) { [IO.Directory]::Delete($settings) }
+    New-Item -ItemType Directory -Force $settings | Out-Null
+    # Whoever made the folder may have given themselves rights: take ownership,
+    # drop every explicit entry, then allow only what is needed.
+    foreach ($arguments in @(
+            , @('/setowner', '*S-1-5-32-544')
+            , @('/reset')
+            , @('/inheritance:r', '/grant:r', '*S-1-5-32-544:(OI)(CI)F', '*S-1-5-18:(OI)(CI)F', '*S-1-5-19:(OI)(CI)M', '*S-1-5-11:(OI)(CI)RX'))) {
+        & $icacls $settings @arguments /q | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'could not protect the settings folder' }
     }
+    foreach ($item in Get-ChildItem -LiteralPath $settings -Force) {
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            if ($item.PSIsContainer) { [IO.Directory]::Delete($item.FullName) } else { [IO.File]::Delete($item.FullName) }
+        } else {
+            & $icacls $item.FullName /setowner '*S-1-5-32-544' /q | Out-Null
+            & $icacls $item.FullName /reset /q | Out-Null
+        }
+    }
+    Start-Transcript -Path "$settings\t2remote-install.log" -Force | Out-Null
+
+    $url = 'https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/download/26.12.3/VirtualDisplayDriver-x64.Driver.Only.zip'
+    $sha256 = '9238068C6288E05445381E7BFB111D71E1A554D44F5F9293D5156D181C83C066'
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    $ProgressPreference = 'SilentlyContinue'
+    Invoke-WebRequest -UseBasicParsing $url -OutFile "$work\vdd.zip"
+    $actual = (Get-FileHash "$work\vdd.zip" -Algorithm SHA256).Hash
+    if ($actual -ne $sha256) { throw "downloaded driver does not match the expected hash: $actual" }
+    Expand-Archive "$work\vdd.zip" "$work\files"
+    $driver = Split-Path (Get-ChildItem "$work\files" -Recurse -Filter MttVDD.inf | Select-Object -First 1).FullName
     foreach ($name in 'MttVDD.cat', 'MttVDD.dll') {
-        $signature = Get-AuthenticodeSignature (Join-Path $Driver $name)
-        if ($signature.Status -ne 'Valid') { throw "$name signature is $($signature.Status)" }
+        $signature = Get-AuthenticodeSignature (Join-Path $driver $name)
+        if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'SignPath Foundation') {
+            throw "$name is not signed as expected: $($signature.Status)"
+        }
     }
 
-    # Settings the driver reads: one monitor, plus tablet-shaped resolutions.
-    $settings = 'C:\VirtualDisplayDriver'
-    New-Item -ItemType Directory -Force $settings | Out-Null
+    # Settings: one monitor, plus tablet-shaped resolutions.
     if (Test-Path "$settings\vdd_settings.xml") {
-        Copy-Item "$settings\vdd_settings.xml" "$settings\vdd_settings.xml.before-t2remote" -Force
+        Move-Item "$settings\vdd_settings.xml" "$settings\vdd_settings.xml.before-t2remote" -Force
     }
-    [xml]$xml = Get-Content (Join-Path $Driver 'vdd_settings.xml') -Raw
+    [xml]$xml = Get-Content (Join-Path $driver 'vdd_settings.xml') -Raw
     $root = $xml.vdd_settings
     foreach ($node in @($root.global.SelectNodes('g_refresh_rate'))) {
         if ($node.InnerText -notin '60', '120') { [void]$root.global.RemoveChild($node) }
@@ -54,8 +86,8 @@ try {
     }
     $xml.Save("$settings\vdd_settings.xml")
 
-    $inf = (Resolve-Path (Join-Path $Driver 'MttVDD.inf')).Path
-    pnputil /add-driver $inf /install
+    $inf = Join-Path $driver 'MttVDD.inf'
+    & "$system\pnputil.exe" /add-driver $inf /install
 
     $existing = Get-PnpDevice -Class Display -ErrorAction SilentlyContinue |
         Where-Object { (Get-PnpDeviceProperty -InstanceId $_.InstanceId -KeyName DEVPKEY_Device_HardwareIds -ErrorAction SilentlyContinue).Data -contains 'Root\MttVDD' }
@@ -97,8 +129,11 @@ public static class RootDevice {
         "device already present: $($existing.InstanceId)"
     }
     'RESULT ok'
+    $code = 0
 } catch {
     "RESULT failed: $($_.Exception.Message)"
 } finally {
-    Stop-Transcript | Out-Null
+    try { Stop-Transcript | Out-Null } catch {}
+    Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
 }
+exit $code

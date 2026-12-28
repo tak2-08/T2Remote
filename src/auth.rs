@@ -10,11 +10,14 @@ use std::{
 use ring::rand::{SecureRandom, SystemRandom};
 
 const MAX_FAILS: u32 = 5;
+/// First lock; it doubles every time, up to a day.
 const LOCK: Duration = Duration::from_secs(60);
+const LONGEST_LOCK: Duration = Duration::from_secs(24 * 3600);
 
 struct State {
     pin: String,
     fails: u32,
+    lockouts: u32,
     locked_until: Option<Instant>,
     /// SHA-256 (hex) of every paired token.
     devices: Vec<String>,
@@ -27,7 +30,10 @@ pub struct Auth {
 
 pub enum PairError {
     Wrong,
-    Locked,
+    /// Refused without looking; try again after this long.
+    Locked(Duration),
+    /// This attempt started a lock.
+    LockedNow(Duration),
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -42,6 +48,10 @@ fn unhex(text: &str) -> Option<Vec<u8>> {
         .step_by(2)
         .map(|i| u8::from_str_radix(&text[i..i + 2], 16).ok())
         .collect()
+}
+
+pub fn device_id(token: &str) -> String {
+    hash(token)
 }
 
 fn hash(token: &str) -> String {
@@ -75,6 +85,7 @@ impl Auth {
             state: Mutex::new(State {
                 pin: new_pin(),
                 fails: 0,
+                lockouts: 0,
                 locked_until: None,
                 devices,
             }),
@@ -88,8 +99,11 @@ impl Auth {
 
     pub fn pair(&self, code: &str) -> Result<String, PairError> {
         let mut s = self.state.lock().unwrap();
-        if s.locked_until.is_some_and(|t| Instant::now() < t) {
-            return Err(PairError::Locked);
+        if let Some(until) = s.locked_until {
+            let left = until.saturating_duration_since(Instant::now());
+            if !left.is_zero() {
+                return Err(PairError::Locked(left));
+            }
         }
         if ring::digest::digest(&ring::digest::SHA256, code.as_bytes()).as_ref()
             != ring::digest::digest(&ring::digest::SHA256, s.pin.as_bytes()).as_ref()
@@ -97,14 +111,20 @@ impl Auth {
             s.fails += 1;
             if s.fails >= MAX_FAILS {
                 s.fails = 0;
-                s.locked_until = Some(Instant::now() + LOCK);
+                s.lockouts += 1;
+                let lock = LOCK
+                    .saturating_mul(1 << (s.lockouts - 1).min(16))
+                    .min(LONGEST_LOCK);
+                s.locked_until = Some(Instant::now() + lock);
                 s.pin = new_pin();
+                return Err(PairError::LockedNow(lock));
             }
             return Err(PairError::Wrong);
         }
         let token = hex(&random::<32>());
         s.devices.push(hash(&token));
         s.fails = 0;
+        s.lockouts = 0;
         s.pin = new_pin();
         if let Err(e) = fs::write(&self.file, s.devices.join("\n")) {
             crate::logfile::line(&format!("could not save paired devices: {e}"));
@@ -123,14 +143,19 @@ impl Auth {
 
     /// `proof` is HMAC-SHA256(SHA256(token), nonce). Over plain HTTP the token
     /// itself then only crosses the network once, when the device is paired.
-    pub fn check(&self, nonce: &str, proof: &str) -> bool {
-        let Some(proof) = unhex(proof) else {
-            return false;
-        };
-        self.state.lock().unwrap().devices.iter().any(|key| {
-            let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key.as_bytes());
-            ring::hmac::verify(&key, nonce.as_bytes(), &proof).is_ok()
-        })
+    /// Returns which paired device answered.
+    pub fn check(&self, nonce: &str, proof: &str) -> Option<String> {
+        let proof = unhex(proof)?;
+        self.state
+            .lock()
+            .unwrap()
+            .devices
+            .iter()
+            .find(|device| {
+                let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, device.as_bytes());
+                ring::hmac::verify(&key, nonce.as_bytes(), &proof).is_ok()
+            })
+            .cloned()
     }
 }
 
@@ -149,10 +174,30 @@ mod tests {
         let nonce = auth.nonce();
         let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, super::hash(&token).as_bytes());
         let proof = super::hex(ring::hmac::sign(&key, nonce.as_bytes()).as_ref());
-        assert!(auth.check(&nonce, &proof));
-        assert!(!auth.check(&auth.nonce(), &proof), "a proof must not be reusable");
-        assert!(!auth.check(&nonce, "zz"));
+        assert!(auth.check(&nonce, &proof).is_some());
+        assert!(auth.check(&auth.nonce(), &proof).is_none(), "a proof must not be reusable");
+        assert!(auth.check(&nonce, "zz").is_none());
         assert!(matches!(auth.pair("abc"), Err(PairError::Wrong)));
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn repeated_guessing_is_locked_out_longer_each_time() {
+        let auth = Auth::load(std::env::temp_dir().join("t2remote-no-such-file"));
+        for _ in 0..4 {
+            assert!(matches!(auth.pair("x"), Err(PairError::Wrong)));
+        }
+        let Err(PairError::LockedNow(first)) = auth.pair("x") else {
+            panic!("the fifth miss locks")
+        };
+        assert!(matches!(auth.pair(&auth.pin()), Err(PairError::Locked(_))));
+        auth.state.lock().unwrap().locked_until = None;
+        for _ in 0..4 {
+            assert!(matches!(auth.pair("x"), Err(PairError::Wrong)));
+        }
+        let Err(PairError::LockedNow(second)) = auth.pair("x") else {
+            panic!("and locks again")
+        };
+        assert_eq!(second, first * 2);
     }
 }

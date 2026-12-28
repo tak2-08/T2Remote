@@ -13,10 +13,15 @@ use windows::{
     Win32::{
         Foundation::{CloseHandle, HWND, LPARAM, LRESULT, POINT, WPARAM},
         System::{
+            Com::{
+                CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+                CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+            },
+            DataExchange::AddClipboardFormatListener,
             LibraryLoader::GetModuleHandleW,
             Registry::*,
             SystemInformation::GetSystemDirectoryW,
-            Threading::{WaitForSingleObject, INFINITE},
+            Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE},
         },
         UI::{
             Shell::*,
@@ -25,7 +30,7 @@ use windows::{
     },
 };
 
-use crate::{display, input, server::App};
+use crate::{clipboard, display, input, server::App};
 
 const WM_ICON: u32 = WM_APP;
 const WM_ACTION: u32 = WM_APP + 1;
@@ -41,6 +46,11 @@ pub enum Action {
     /// Install or remove the virtual monitor driver (asks for administrator).
     InstallScreen,
     RemoveScreen,
+    /// Pick a folder to share with the tablet.
+    ShareFolder,
+    /// Notices for the PC user.
+    Paired,
+    Locked,
 }
 
 impl Action {
@@ -53,6 +63,9 @@ impl Action {
             Action::Quit,
             Action::InstallScreen,
             Action::RemoveScreen,
+            Action::ShareFolder,
+            Action::Paired,
+            Action::Locked,
         ]
         .into_iter()
         .find(|&a| a as usize == n)
@@ -165,6 +178,11 @@ fn set_autostart(on: bool) {
     }
 }
 
+/// The driver scripts built into this program. Only exactly these bytes are
+/// ever run as administrator.
+const INSTALL_SCRIPT: &[u8] = include_bytes!("../driver/install-vdd.ps1");
+const REMOVE_SCRIPT: &[u8] = include_bytes!("../driver/uninstall-vdd.ps1");
+
 /// The `driver` folder next to the .exe, if the scripts are there.
 pub fn driver_folder() -> Option<std::path::PathBuf> {
     let folder = std::env::current_exe().ok()?.parent()?.join("driver");
@@ -184,21 +202,61 @@ fn system_powershell() -> Option<String> {
     })
 }
 
+fn base64(bytes: &[u8]) -> String {
+    const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (i, &b)| n | u32::from(b) << (16 - 8 * i));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(char::from(ABC[(n >> (18 - 6 * i)) as usize & 63]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// PowerShell that reads the script once, checks it is the one built into this
+/// program, and runs that very text: swapping the file cannot change what runs.
+fn verified_command(script: &std::path::Path, expected: &[u8]) -> String {
+    let hash: String = ring::digest::digest(&ring::digest::SHA256, expected)
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect();
+    let path = script.to_string_lossy().replace('\'', "''");
+    let command = format!(
+        "$env:PSModulePath=\"$PSHOME\\Modules\";\
+         $bytes=[IO.File]::ReadAllBytes('{path}');\
+         $hash=[BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($bytes)).Replace('-','');\
+         if($hash -ne '{hash}'){{exit 3}};\
+         & ([scriptblock]::Create([Text.Encoding]::UTF8.GetString($bytes)))"
+    );
+    let utf16: Vec<u8> = command.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    format!(
+        "-NoProfile -WindowStyle Hidden -EncodedCommand {}",
+        base64(&utf16)
+    )
+}
+
 /// Runs one of the driver scripts as administrator and tidies up afterwards.
 fn driver(script: &'static str) {
     let Some(folder) = driver_folder() else {
         error_box("driver 폴더가 없어요. 배포 압축 파일의 폴더 구조를 그대로 두고 실행해 주세요.");
         return;
     };
+    let expected = if script.starts_with("install") {
+        INSTALL_SCRIPT
+    } else {
+        REMOVE_SCRIPT
+    };
     std::thread::spawn(move || {
-        let mut parameters = format!(
-            "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{}\"",
-            folder.join(script).display()
-        );
-        if script.starts_with("install") {
-            parameters.push_str(&format!(" -Driver \"{}\"", folder.join("files").display()));
-        }
-        let parameters = wide(&parameters);
+        let parameters = wide(&verified_command(&folder.join(script), expected));
         let Some(program) = system_powershell() else { return };
         let program = wide(&program);
         let mut info = SHELLEXECUTEINFOW {
@@ -210,17 +268,88 @@ fn driver(script: &'static str) {
             nShow: SW_HIDE.0,
             ..Default::default()
         };
+        let mut code = 0u32;
         unsafe {
             // Fails when the administrator prompt is declined: nothing to do.
             if ShellExecuteExW(&mut info).is_err() {
                 return;
             }
             WaitForSingleObject(info.hProcess, INFINITE);
+            let _ = GetExitCodeProcess(info.hProcess, &mut code);
             let _ = CloseHandle(info.hProcess);
         }
         // A freshly installed virtual monitor is on the desktop right away.
         display::reset();
-        crate::logfile::line(&format!("driver script {script} finished"));
+        crate::logfile::line(&format!("driver script {script} finished ({code})"));
+        if code != 0 {
+            error_box("드라이버 작업을 마치지 못했어요. 로그: C:\\VirtualDisplayDriver\\t2remote-install.log");
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn base64_matches_the_standard() {
+        for (plain, coded) in [("", ""), ("f", "Zg=="), ("fo", "Zm8="), ("foo", "Zm9v")] {
+            assert_eq!(super::base64(plain.as_bytes()), coded);
+        }
+    }
+
+    /// Runs the elevation command, without elevation, on a harmless script.
+    #[test]
+    fn only_the_expected_script_is_run() {
+        let dir = std::env::temp_dir().join(format!("t2script it's-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("s.ps1");
+        let original: &[u8] = b"$x = 1\nexit 7\n";
+        let run = |content: &[u8]| {
+            std::fs::write(&script, content).unwrap();
+            let parameters = super::verified_command(&script, original);
+            std::process::Command::new(super::system_powershell().unwrap())
+                .args(parameters.split(' '))
+                .status()
+                .unwrap()
+                .code()
+        };
+        assert_eq!(run(original), Some(7));
+        assert_eq!(run(b"exit 99\n"), Some(3), "a changed script must not run");
+        std::fs::remove_dir_all(dir).ok();
+    }
+}
+/// The user's Downloads folder, the first thing shared.
+pub fn downloads() -> Option<std::path::PathBuf> {
+    unsafe {
+        let raw = SHGetKnownFolderPath(&FOLDERID_Downloads, KF_FLAG_DEFAULT, None).ok()?;
+        let path = raw.to_string().ok().map(std::path::PathBuf::from);
+        CoTaskMemFree(Some(raw.0 as *const _));
+        path
+    }
+}
+
+/// Windows' own folder chooser, on its own thread so the tray stays responsive.
+fn pick_folder(app: Arc<App>) {
+    std::thread::spawn(move || unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let chosen = (|| -> windows::core::Result<std::path::PathBuf> {
+            let dialog: IFileOpenDialog =
+                CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+            dialog.SetOptions(dialog.GetOptions()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)?;
+            dialog.SetTitle(w!("태블릿과 공유할 폴더"))?;
+            let owner = FindWindowW(w!("Chrome_WidgetWin_1"), w!("T2Remote")).ok();
+            dialog.Show(owner)?;
+            let raw = dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
+            let path = std::path::PathBuf::from(raw.to_string().unwrap_or_default());
+            CoTaskMemFree(Some(raw.0 as *const _));
+            Ok(path)
+        })();
+        // Cancelling the dialog is an error too: nothing to do then.
+        if let Ok(folder) = chosen {
+            if folder.is_dir() {
+                app.files.add_folder(folder);
+            }
+        }
+        CoUninitialize();
     });
 }
 
@@ -261,7 +390,7 @@ fn add_icon(window: HWND) {
 }
 
 /// A passing notice instead of a window: nothing to click away.
-fn balloon(window: HWND) {
+fn notice(window: HWND, title: &str, text: &str) {
     let mut data = icon_data(window);
     data.uFlags = NIF_INFO;
     data.dwInfoFlags = NIIF_USER;
@@ -270,8 +399,8 @@ fn balloon(window: HWND) {
         let n = text.len().min(into.len());
         into[..n].copy_from_slice(&text[..n]);
     };
-    copy(&mut data.szInfoTitle, "T2Remote가 켜졌어요");
-    copy(&mut data.szInfo, "이 아이콘을 누르면 QR·PIN 창이 열려요.");
+    copy(&mut data.szInfoTitle, title);
+    copy(&mut data.szInfo, text);
     unsafe {
         let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
     }
@@ -315,10 +444,17 @@ fn perform(window: HWND, action: Action) {
     let Some(tray) = TRAY.get() else { return };
     match action {
         Action::Open => open_window(&tray.url),
-        Action::Disconnect => {
-            tray.app.generation.send_modify(|g| *g += 1);
-            display::reset();
-        }
+        Action::Disconnect => tray.app.disconnect(),
+        Action::Paired => notice(
+            window,
+            "새 기기가 연결됐어요",
+            "PIN으로 페어링했어요. 모르는 기기라면 devices.txt를 지우고 다시 시작하세요.",
+        ),
+        Action::Locked => notice(
+            window,
+            "PIN이 여러 번 틀렸어요",
+            "같은 네트워크의 누군가 PIN을 맞히는 중일 수 있어요. 잠금이 점점 길어집니다.",
+        ),
         Action::Autostart => set_autostart(!autostart()),
         Action::Restart => {
             let started = std::env::current_exe().and_then(|exe| {
@@ -335,6 +471,7 @@ fn perform(window: HWND, action: Action) {
         Action::Quit => quit(window),
         Action::InstallScreen => driver("install-vdd.ps1"),
         Action::RemoveScreen => driver("uninstall-vdd.ps1"),
+        Action::ShareFolder => pick_folder(tray.app.clone()),
     }
 }
 
@@ -366,6 +503,14 @@ unsafe extern "system" fn procedure(
             if let Some(action) = Action::from(wparam.0) {
                 perform(window, action);
             }
+            LRESULT(0)
+        }
+        WM_CLIPBOARDUPDATE => {
+            clipboard::changed(window);
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == clipboard::TIMER => {
+            clipboard::forward(window);
             LRESULT(0)
         }
         // Explorer restarted: the icon has to be added again.
@@ -411,8 +556,15 @@ pub fn run(
         )?;
         WINDOW.store(window.0 as isize, Ordering::SeqCst);
         add_icon(window);
+        if let Err(e) = AddClipboardFormatListener(window) {
+            crate::logfile::line(&format!("clipboard sharing unavailable: {e}"));
+        }
         if announce {
-            balloon(window);
+            notice(
+                window,
+                "T2Remote가 켜졌어요",
+                "이 아이콘을 누르면 QR·PIN 창이 열려요.",
+            );
         }
         let mut message = MSG::default();
         while GetMessageW(&mut message, None, 0, 0).0 > 0 {

@@ -215,7 +215,12 @@ fn attach(width: u32, height: u32) -> Option<Monitor> {
 
 /// Removes the virtual monitor from the desktop.
 fn detach() {
-    for screen in monitors().iter().filter(|m| m.virtual_screen && m.attached) {
+    let list = monitors();
+    // With the real monitor off or unplugged this is the only screen: keep it.
+    if !list.iter().any(|m| m.attached && !m.virtual_screen) {
+        return;
+    }
+    for screen in list.iter().filter(|m| m.virtual_screen && m.attached) {
         let device = wide(&screen.name);
         let mut mode = DEVMODEW {
             dmSize: std::mem::size_of::<DEVMODEW>() as u16,
@@ -279,6 +284,26 @@ pub fn session_ended(session: u64) {
 pub fn session_started() {
     STATE.lock().unwrap().target = None;
     VERSION.fetch_add(1, Ordering::SeqCst);
+}
+
+/// Whether a viewer asked for the virtual monitor. It can also be the primary
+/// monitor on its own (real monitor off), which is not "second monitor" use.
+pub fn is_extended() -> bool {
+    let state = STATE.lock().unwrap();
+    state.owner.is_some() && state.target.is_some()
+}
+
+/// Runs for the life of the app: a virtual monitor nobody is using must not
+/// stay beside a real one (for example after the real one was switched on again).
+pub fn tidy_forever() {
+    thread::spawn(|| loop {
+        thread::sleep(Duration::from_secs(10));
+        let state = STATE.lock().unwrap();
+        if state.owner.is_none() {
+            detach();
+        }
+        drop(state);
+    });
 }
 
 /// Start-up and exit: never leave an invisible monitor on the desktop.

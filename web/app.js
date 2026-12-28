@@ -31,6 +31,8 @@
     if (ws) { ws.onclose = ws.onmessage = null; ws.close(); ws = null; }
     if (pc) { pc.onconnectionstatechange = pc.ontrack = null; pc.close(); pc = null; }
     channel = null;
+    // Start the next stream muted, or the browser would refuse to play it.
+    Share.mute();
     video.srcObject = null;
   }
 
@@ -62,7 +64,8 @@
         token.clear();
         askPin('다시 페어링이 필요해요. PIN을 입력하세요');
       } else if (m.t === 'wrong' || m.t === 'locked') {
-        askPin(m.t === 'wrong' ? 'PIN이 달라요' : '시도가 너무 많아요. 1분 뒤 새 PIN을 입력하세요');
+        const wait = m.seconds >= 120 ? `약 ${Math.ceil(m.seconds / 60)}분` : '1분';
+        askPin(m.t === 'wrong' ? 'PIN이 달라요' : `시도가 너무 많아요. ${wait} 뒤 새 PIN을 입력하세요`);
         pinBox.classList.remove('shake'); void pinBox.offsetWidth; pinBox.classList.add('shake');
       } else if (m.t === 'answer' && pc) {
         await pc.setRemoteDescription({ type: 'answer', sdp: m.sdp });
@@ -101,12 +104,16 @@
   async function offer() {
     const peer = pc = new RTCPeerConnection();
     peer.addTransceiver('video', { direction: 'recvonly' });
+    peer.addTransceiver('audio', { direction: 'recvonly' });
     channel = peer.createDataChannel('input', { ordered: true });
     Touch.connect(channel);
+    Share.connect(channel);
+    const media = new MediaStream();
     peer.ontrack = event => {
       // Ask for the smallest buffer the browser allows.
-      if ('jitterBufferTarget' in event.receiver) event.receiver.jitterBufferTarget = 0;
-      video.srcObject = new MediaStream([event.track]);
+      if ('jitterBufferTarget' in event.receiver) event.receiver.jitterBufferTarget = event.track.kind === 'video' ? 0 : 40;
+      media.addTrack(event.track);
+      if (video.srcObject !== media) video.srcObject = media;
       // iOS does not start a hidden video: render it behind the home screen.
       stage.hidden = false;
       video.play().catch(() => {});
@@ -116,7 +123,11 @@
         lost('연결이 끊겼어요. 다시 시도합니다.');
       }
     };
-    await peer.setLocalDescription(await peer.createOffer());
+    const description = await peer.createOffer();
+    // Without this the browser plays the PC's sound in mono.
+    const opus = description.sdp.match(/a=rtpmap:(\d+) opus\/48000\/2/)?.[1];
+    const sdp = opus ? description.sdp.replace(`a=fmtp:${opus} `, `a=fmtp:${opus} stereo=1;`) : description.sdp;
+    await peer.setLocalDescription({ type: 'offer', sdp });
     await new Promise(resolve => {
       const done = () => peer.iceGatheringState === 'complete' && resolve();
       peer.addEventListener('icegatheringstatechange', done);
@@ -140,6 +151,7 @@
   $('disconnect').addEventListener('click', () => {
     stopped = true;
     close();
+    Share.close();
     show('연결을 끊었어요', { button: true });
   });
   retry.addEventListener('click', connect);
