@@ -6,7 +6,7 @@
 
 ![T2Remote 태블릿 화면](docs/tablet.jpg)
 
-*위 화면의 PC 영상 자리는 빈 배경으로 바꾼 것입니다.*
+*PC 화면 부분은 설명용으로 만든 예시입니다. 배경 사진: [Philip Oroni](https://unsplash.com/@philipsfuture), [Unsplash License](https://unsplash.com/license).*
 
 ## 할 수 있는 것
 

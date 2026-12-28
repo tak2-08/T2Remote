@@ -8,7 +8,7 @@ The user interface is currently **Korean only**.
 
 ![T2Remote on a tablet](docs/tablet.jpg)
 
-*The PC picture in this screenshot was replaced with a blank background.*
+*The PC desktop shown is an illustration. Wallpaper photo: [Philip Oroni](https://unsplash.com/@philipsfuture), [Unsplash License](https://unsplash.com/license).*
 
 ## Features
 
