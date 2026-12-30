@@ -15,6 +15,7 @@ The user interface is currently **Korean only**.
 - **Laptop layout:** a large touch screen on top, a trackpad in the middle below it (buttons above the pad), widgets on both sides
 - **Optional widgets:** CPU/GPU/RAM, clock, media and volume, shortcuts
 - **Keyboard:** opens by itself when you tap a text field on the PC; optional shortcut row
+- **Game mode:** a game pad below the picture, seen by the PC as an Xbox controller or as keyboard and mouse
 - **Second monitor:** use the tablet as an extra screen
 - **Sound:** hear the PC on the tablet
 - **Clipboard:** text copied on the PC is offered to the tablet
@@ -35,6 +36,16 @@ Text copied on the tablet is not sent to the PC automatically; paste it through 
 2. Run `T2Remote.exe`. The binary is not code-signed: if "Windows protected your PC" appears, choose **More info → Run anyway**.
 3. In the firewall prompt, allow **private networks** only.
 4. Scan the QR code shown on the PC (or open `http://PC-IP:8480`), then enter the 6-digit PIN.
+
+## Game mode
+
+When a game comes to the front, the tablet shows the PC picture as large as possible with a game pad below it (translucent over the picture where there is no room). **게임** in the menu turns it on and off by hand.
+
+- **Xbox pad:** Windows sees an Xbox 360 controller. Needs the [ViGEmBus](https://github.com/nefarius/ViGEmBus) 1.22.0 driver (BSD-3-Clause, no longer developed since 2023): press **게임 패드 → 설치** in the PC window; the official release is checked by hash and signature. Remove it from Windows' list of installed apps.
+- **Keyboard and mouse:** no driver; real key presses and relative mouse motion. Keys can be changed per game.
+- While a game hides the mouse pointer, dragging on the picture turns the camera.
+- Windows blocks keyboard and mouse input to games running as administrator, and some anti-cheat systems reject virtual input. Rumble works in Android browsers only.
+- **Not yet verified:** tested only with a browser on the PC and a test window, not on a real tablet or with a real game. The driver install and the Xbox pad are untested.
 
 ## Sound, clipboard, files
 

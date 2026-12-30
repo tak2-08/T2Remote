@@ -29,7 +29,7 @@ Copy-Item "$env:CARGO_TARGET_DIR\release\t2remote.exe" "$stage\T2Remote.exe"
 Copy-Item README.md, README.en.md, LICENSE, THIRD_PARTY_LICENSES.txt, shortcuts.ps1 $stage
 New-Item -ItemType Directory -Force "$stage\docs" | Out-Null
 Copy-Item docs\tablet.jpg "$stage\docs"
-Copy-Item driver\install-vdd.ps1, driver\uninstall-vdd.ps1 "$stage\driver"
+Copy-Item driver\install-vdd.ps1, driver\uninstall-vdd.ps1, driver\install-gamepad.ps1 "$stage\driver"
 Compress-Archive "$stage\*" "dist\$name.zip" -Force
 "dist\$name.zip"
 (Get-FileHash "dist\$name.zip" -Algorithm SHA256).Hash

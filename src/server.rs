@@ -29,7 +29,7 @@ use tokio::sync::watch;
 
 use crate::{
     auth::{Auth, PairError},
-    audio::Sound, auth, display, files, icons, input, rtc, tray,
+    audio::Sound, auth, display, files, icons, input, pad, rtc, tray,
     video::Hub,
 };
 
@@ -134,6 +134,8 @@ fn client(router: Router<Arc<App>>) -> Router<Arc<App>> {
         )
         .route("/touch.js", asset!("../web/touch.js", "text/javascript; charset=utf-8"))
         .route("/share.js", asset!("../web/share.js", "text/javascript; charset=utf-8"))
+        .route("/game.js", asset!("../web/game.js", "text/javascript; charset=utf-8"))
+        .route("/game.css", asset!("../web/game.css", "text/css; charset=utf-8"))
         .route("/files/list", get(files::list))
         .route("/files/get", get(files::download))
         .route("/files/put", axum::routing::put(files::upload))
@@ -282,6 +284,7 @@ async fn state(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
             "installed": display::monitors().iter().any(|m| m.virtual_screen),
             "installable": tray::driver_folder().is_some(),
         },
+        "pad": {"installed": pad::driver_installed(), "installable": tray::driver_folder().is_some()},
     }))
     .into_response()
 }
@@ -312,6 +315,7 @@ async fn control(
         "quit" => tray::Action::Quit,
         "install-screen" => tray::Action::InstallScreen,
         "remove-screen" => tray::Action::RemoveScreen,
+        "install-pad" => tray::Action::InstallPad,
         _ => return StatusCode::NOT_FOUND,
     };
     // Let this response leave before the process goes away.

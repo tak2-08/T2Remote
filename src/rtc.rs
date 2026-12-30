@@ -3,7 +3,8 @@
 use std::{
     error::Error,
     net::IpAddr,
-    sync::{atomic::Ordering, Arc},
+    sync::{atomic::Ordering, Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 use serde_json::json;
@@ -18,6 +19,7 @@ use webrtc::{
     ice::{mdns::MulticastDnsMode, network_type::NetworkType},
     interceptor::registry::Registry,
     media::Sample,
+    rtp::extension::{playout_delay_extension::PlayoutDelayExtension, HeaderExtension},
     peer_connection::{
         configuration::RTCConfiguration, peer_connection_state::RTCPeerConnectionState,
         sdp::session_description::RTCSessionDescription, RTCPeerConnection,
@@ -25,11 +27,20 @@ use webrtc::{
     rtcp::payload_feedbacks::{
         full_intra_request::FullIntraRequest, picture_loss_indication::PictureLossIndication,
     },
-    rtp_transceiver::rtp_codec::RTCRtpCodecCapability,
+    rtp_transceiver::rtp_codec::{
+        RTCRtpCodecCapability, RTCRtpHeaderExtensionCapability, RTPCodecType,
+    },
     track::track_local::{track_local_static_sample::TrackLocalStaticSample, TrackLocal},
 };
 
-use crate::{audio, clipboard, display, files, input, server::App, video::Hub};
+use crate::{
+    audio, clipboard, display, files, game, input, pad,
+    rate::Rate,
+    server::App,
+    video::{Frame, Hub},
+};
+
+const PLAYOUT_DELAY: &str = "http://www.webrtc.org/experiments/rtp-hdrext/playout-delay";
 
 /// Keeps the viewer count correct however the streaming task ends.
 struct Viewer(Arc<Hub>);
@@ -63,6 +74,49 @@ fn pieces(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// Sends pictures with the moment they were taken as their timestamp. The
+/// library derives timestamps from durations, one picture late, which looks like
+/// network jitter to the browser and makes it hold pictures back.
+struct Pictures {
+    track: Arc<TrackLocalStaticSample>,
+    first: Option<Instant>,
+    /// 90 kHz ticks given to the library so far.
+    ticks: u64,
+}
+
+impl Pictures {
+    async fn send(&mut self, frame: Frame) -> webrtc::error::Result<()> {
+        let first = *self.first.get_or_insert(frame.taken);
+        let ticks = ((frame.taken - first).as_micros() * 9 / 100) as u64;
+        // Half a tick more, so rounding down lands on the intended one.
+        let gap = Duration::from_nanos((ticks - self.ticks) * 100_000 / 9 + 5_000);
+        self.ticks = ticks;
+        // An empty sample only moves the clock.
+        self.track.write_sample(&Sample { duration: gap, ..Default::default() }).await?;
+        // "Show it the moment it is decoded."
+        let now = HeaderExtension::PlayoutDelay(PlayoutDelayExtension::default());
+        let sample = Sample { data: frame.data, ..Default::default() };
+        self.track.write_sample_with_extensions(&sample, &[now]).await
+    }
+}
+
+/// What the tablet says about the link, once a second.
+fn adapt(hub: &Hub, rate: &Mutex<Rate>, report: &serde_json::Value) -> String {
+    let ceiling = hub.ceiling();
+    let bitrate = rate.lock().unwrap().report(
+        report["lost"].as_f64().unwrap_or(0.0),
+        report["trip"].as_f64(),
+        ceiling,
+        Instant::now(),
+    );
+    hub.bitrate.store(bitrate, Ordering::SeqCst);
+    json!({
+        "t": "host", "bitrate": bitrate,
+        "delay": f64::from(hub.delay.load(Ordering::Relaxed)) / 1000.0,
+    })
+    .to_string()
+}
+
 pub async fn answer(
     app: Arc<App>,
     offer: String,
@@ -77,6 +131,11 @@ pub async fn answer(
     display::session_started();
     let mut media = MediaEngine::default();
     media.register_default_codecs()?;
+    media.register_header_extension(
+        RTCRtpHeaderExtensionCapability { uri: PLAYOUT_DELAY.to_owned() },
+        RTPCodecType::Video,
+        None,
+    )?;
     let registry = register_default_interceptors(Registry::new(), &mut media)?;
     let mut settings = SettingEngine::default();
     settings.set_network_types(vec![NetworkType::Udp4]);
@@ -86,6 +145,12 @@ pub async fn answer(
     settings.set_ice_multicast_dns_mode(MulticastDnsMode::Disabled);
     // Offer only the LAN address, not VM or VPN adapters.
     settings.set_ip_filter(Box::new(move |ip| ip == IpAddr::V4(lan_ip)));
+    // A tablet that walked away is given up sooner than after the usual 25 s.
+    settings.set_ice_timeouts(
+        Some(Duration::from_secs(4)),
+        Some(Duration::from_secs(12)),
+        Some(Duration::from_secs(1)),
+    );
     let api = APIBuilder::new()
         .with_media_engine(media)
         .with_interceptor_registry(registry)
@@ -108,7 +173,26 @@ pub async fn answer(
 
     let data_app = app.clone();
     let clip_stop = stop.clone();
+    // A new viewer starts from the top and is lowered when its link needs it.
+    hub.gaming.store(false, Ordering::SeqCst);
+    hub.bitrate.store(hub.ceiling(), Ordering::SeqCst);
+    let rate = Arc::new(Mutex::new(Rate::new(hub.ceiling())));
     pc.on_data_channel(Box::new(move |channel| {
+        // Snapshots of the on-screen controller, outside the ordered queue.
+        if channel.label() == "pad" {
+            channel.on_message(Box::new(move |message| {
+                pad::handle(&message.data, session);
+                Box::pin(async {})
+            }));
+            channel.on_close(Box::new(move || {
+                if session == input::session() {
+                    pad::release();
+                }
+                Box::pin(async {})
+            }));
+            return Box::pin(async {});
+        }
+        let rate = rate.clone();
         let (reply, mut replies) = mpsc::unbounded_channel::<String>();
         // Weak: the channel owns the handler that owns `reply`.
         let weak = Arc::downgrade(&channel);
@@ -143,10 +227,38 @@ pub async fn answer(
             }
         });
         channel.on_message(Box::new(move |message| {
-            let asks_for_files = serde_json::from_slice::<serde_json::Value>(&message.data)
-                .is_ok_and(|m| m["t"] == "files");
+            let value = serde_json::from_slice::<serde_json::Value>(&message.data).unwrap_or_default();
+            let asks_for_files = value["t"] == "files";
+            let current = *app.generation.borrow() == session;
+            match value["t"].as_str() {
+                Some("net") if current => {
+                    let _ = reply.send(adapt(&app.hub, &rate, &value));
+                    return Box::pin(async {});
+                }
+                // The picture froze on the tablet: start over with a key frame.
+                Some("refresh") if current => {
+                    app.hub.need_key.store(true, Ordering::SeqCst);
+                    return Box::pin(async {});
+                }
+                // The game layout is showing: more motion, more bits; and the
+                // controller should exist before the game looks for one.
+                Some("game") if current => {
+                    app.hub.gaming.store(value["on"] == true, Ordering::SeqCst);
+                    return Box::pin(async {});
+                }
+                Some("plug") if current => {
+                    pad::plug(session, &reply);
+                    return Box::pin(async {});
+                }
+                Some("watch") if current => {
+                    game::subscribe(session, &reply);
+                    return Box::pin(async {});
+                }
+                Some("net" | "refresh" | "game" | "plug" | "watch") => return Box::pin(async {}),
+                _ => {}
+            }
             // Messages still arriving after a disconnect must get nothing.
-            if asks_for_files && *app.generation.borrow() == session {
+            if asks_for_files && current {
                 let answer = json!({
                     "t": "files",
                     "token": app.files.issue(),
@@ -159,8 +271,10 @@ pub async fn answer(
             }
             Box::pin(async {})
         }));
-        channel.on_close(Box::new(|| {
-            input::release();
+        channel.on_close(Box::new(move || {
+            if session == input::session() {
+                input::release();
+            }
             Box::pin(async {})
         }));
         Box::pin(async {})
@@ -168,6 +282,11 @@ pub async fn answer(
     let (state_tx, mut state_rx) = watch::channel(RTCPeerConnectionState::New);
     pc.on_peer_connection_state_change(Box::new(move |state| {
         crate::logfile::line(&format!("webrtc: {state}"));
+        if state != RTCPeerConnectionState::Connected && session == input::session() {
+            // Nothing may stay pressed while the link is away.
+            input::release();
+            pad::release();
+        }
         let _ = state_tx.send(state);
         Box::pin(async {})
     }));
@@ -186,8 +305,9 @@ pub async fn answer(
             ..Default::default()
         },
         "sound".to_owned(),
-        // The same stream as the picture, so the browser keeps them in sync.
-        "t2remote".to_owned(),
+        // Not the picture's stream: a browser holds pictures back until the
+        // sound of the same stream has been buffered.
+        "t2remote-sound".to_owned(),
     ));
     if wants_sound {
         let sound_sender = pc
@@ -279,6 +399,7 @@ pub async fn answer(
             hub.viewers.fetch_add(1, Ordering::SeqCst);
             let _viewer = Viewer(hub.clone());
             hub.need_key.store(true, Ordering::SeqCst);
+            let mut pictures = Pictures { track, first: None, ticks: 0 };
             // Deltas are useless until a key frame has been sent.
             let mut synced = false;
             loop {
@@ -287,12 +408,7 @@ pub async fn answer(
                         Ok(frame) => {
                             synced |= frame.key;
                             if !synced { continue; }
-                            let sample = Sample {
-                                data: frame.data,
-                                duration: frame.duration,
-                                ..Default::default()
-                            };
-                            if track.write_sample(&sample).await.is_err() { break; }
+                            if pictures.send(frame).await.is_err() { break; }
                         }
                         Err(RecvError::Lagged(_)) => {
                             synced = false;
@@ -313,7 +429,11 @@ pub async fn answer(
                 }
             }
         }
-        input::release();
+        if session == input::session() {
+            input::release();
+        }
+        pad::session_ended(session);
+        game::unsubscribe(session);
         display::session_ended(session);
         let _ = stream_pc.close().await;
     });

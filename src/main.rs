@@ -8,10 +8,14 @@ mod clipboard;
 mod crash;
 mod display;
 mod files;
+mod game;
 mod gate;
 mod icons;
 mod input;
 mod logfile;
+mod pad;
+mod perf;
+mod rate;
 mod rtc;
 mod server;
 mod stats;
@@ -153,6 +157,7 @@ fn run() -> Result<(), Box<dyn Error>> {
 
     logfile::open(&options.data);
     crash::install();
+    perf::process();
     // ring keeps the build free of CMake and NASM; aws-lc-rs would need both.
     #[allow(deprecated)]
     let provider = rustls::crypto::ring::default_provider();
@@ -283,6 +288,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         args.push("--dev".into());
     }
     tray::run(app, local_url, args, announce)?;
+    pad::quit();
     display::reset();
     runtime.shutdown_background();
     Ok(())

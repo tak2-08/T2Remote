@@ -22,7 +22,7 @@ window.Touch = (() => {
   let trackpad = pref.get('mode', 'touch') === 'trackpad';
   let split = Number(pref.get('split', '0')) || 0;
   // Widgets and the key row are all opt-in; key groups start complete.
-  const DEFAULTS = { clip: true, menubar: false, stats: false, clock: false, media: false, shortcuts: false, keyrow: false,
+  const DEFAULTS = { clip: true, autogame: true, perf: false, menubar: false, stats: false, clock: false, media: false, shortcuts: false, keyrow: false,
     'keys-mod': true, 'keys-arrow': true, 'keys-edit': true, 'keys-nav': true };
   const option = name => pref.get(`opt-${name}`, DEFAULTS[name] ? '1' : '0') === '1';
   const WIDGETS = { stats: 'stats', clock: 'w-clock', media: 'w-media', shortcuts: 'w-shortcuts' };
@@ -37,7 +37,8 @@ window.Touch = (() => {
   const keyboardOpen = () => document.activeElement === typing;
   const laptop = () => document.body.classList.contains('laptop');
   // Screen-as-trackpad only exists without a separate trackpad.
-  const screenIsPad = () => trackpad && !laptop() && !extended;
+  const screenIsPad = () => Game.looking() || (trackpad && !laptop() && !extended);
+  const barPinned = () => option('menubar') && !extended && !Game.on;
 
   // ---- Layout -----------------------------------------------------------
 
@@ -46,10 +47,11 @@ window.Touch = (() => {
   function safeArea() {
     if (!insets) {
       const probe = document.createElement('div');
-      probe.style.cssText = 'position:fixed;visibility:hidden;padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom)';
+      probe.style.cssText = 'position:fixed;visibility:hidden;padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)';
       document.body.append(probe);
       const style = getComputedStyle(probe);
-      insets = { top: parseFloat(style.paddingTop) || 0, bottom: parseFloat(style.paddingBottom) || 0 };
+      insets = { top: parseFloat(style.paddingTop) || 0, bottom: parseFloat(style.paddingBottom) || 0,
+        left: parseFloat(style.paddingLeft) || 0, right: parseFloat(style.paddingRight) || 0 };
       probe.remove();
     }
     return insets;
@@ -70,14 +72,20 @@ window.Touch = (() => {
     const typingNow = keyboardOpen();
     keys.hidden = !live || !typingNow || !option('keyrow');
     const keysHeight = keys.hidden ? 0 : keys.offsetHeight || 48;
-    const pinned = option('menubar') && !extended;
+    const pinned = barPinned();
     document.body.classList.toggle('pinned', pinned);
 
     const safe = safeArea();
     let topH = live ? safe.top + (pinned ? BAR : 0) : 0;
     let screenH = height - topH - keysHeight - (typingNow ? 0 : safe.bottom);
     let isLaptop = false;
-    if (live && layout === 'laptop' && !extended && !typingNow && height >= 520) {
+    const gaming = live && Game.on && !typingNow;
+    if (gaming) {
+      // The picture as large as it gets; the controller takes what is left.
+      const natural = innerWidth * (video.videoHeight || 9) / (video.videoWidth || 16);
+      screenH = Math.min(natural, height - topH);
+      Game.place({ top: topH + screenH, bottom: height - Math.min(safe.bottom, 12), left: safe.left, right: innerWidth - safe.right });
+    } else if (live && layout === 'laptop' && !extended && !typingNow && height >= 520) {
       // Too short for both (a phone held sideways): the picture gets it all.
       const room = height - topH;
       const natural = innerWidth * (video.videoHeight || 9) / (video.videoWidth || 16);
@@ -86,7 +94,8 @@ window.Touch = (() => {
       const top = Math.min(wanted, room - 170);
       if (top >= Math.min(natural, room * 0.4)) { screenH = top; isLaptop = true; }
     }
-    if (live && !pinned) {
+    Game.show(gaming);
+    if (live && !pinned && !gaming) {
       const strip = buttonStrip(screenH);
       topH += strip;
       // In the laptop layout the trackpad gives up the space, not the screen.
@@ -102,6 +111,7 @@ window.Touch = (() => {
     placeWidgets(isLaptop);
     $('kb').classList.toggle('on', typingNow);
     $('layout').classList.toggle('on', isLaptop);
+    $('game-button').classList.toggle('on', Game.on);
     if (live) {
       if (typingNow) window.scrollTo(0, 0);
       if (typingNow && zoom > 1.02) centerOn(focus); else apply();
@@ -109,7 +119,7 @@ window.Touch = (() => {
   }
 
   function updateBar() {
-    const pinned = option('menubar') && !extended;
+    const pinned = barPinned();
     bar.hidden = !live || !(pinned || open);
     handle.hidden = !live || pinned;
     handle.classList.toggle('on', open);
@@ -190,6 +200,7 @@ window.Touch = (() => {
   }
 
   function steer(surface, dx, dy, ms) {
+    if (Game.looking()) { Game.look(dx, dy); return; }
     const speed = Math.hypot(dx, dy) / Math.max(8, ms);
     const gain = 1.2 + Math.min(2.2, speed * 1.6);
     const across = clamp(surface.clientWidth, 360, 720);
@@ -259,15 +270,15 @@ window.Touch = (() => {
         const relative = isPad();
         const point = relative ? null : locate(e.clientX, e.clientY);
         // A touch right after a tap can turn into a drag, as on a laptop.
-        const chain = relative && lastTap && e.timeStamp - lastTap.at < 300;
+        const chain = relative && !Game.looking() && lastTap && e.timeStamp - lastTap.at < 300;
         const usable = relative || point !== null;
         const start = { x: e.clientX, y: e.clientY };
         one = { id: e.pointerId, start, last: start, point, relative, chain, moved: e.timeStamp, state: 'pending', probe: ++probeId };
         if (usable) send({ t: 'probe', id: one.probe, ...(point || {}) });
         one.timer = setTimeout(() => {
-          if (one && one.state === 'pending' && usable) { one.state = 'held'; showRing('held'); }
+          if (one && one.state === 'pending' && usable && !Game.looking()) { one.state = 'held'; showRing('held'); }
         }, LONG_PRESS);
-        if (usable && !chain) showRing('filling', e.clientX, e.clientY);
+        if (usable && !chain && !Game.looking()) showRing('filling', e.clientX, e.clientY);
       } else if (fingers.size === 2) {
         cancelPress();
         endDrag();
@@ -466,8 +477,8 @@ window.Touch = (() => {
   // ---- Toolbar and menus ------------------------------------------------
 
   // Buttons must not take focus away from the text field.
-  for (const el of [bar, keys, extras, monitorMenu, settings, $('widgets-left'), $('widgets-right'), deck, $('toast')]) {
-    el.addEventListener('mousedown', e => e.preventDefault());
+  for (const el of [bar, keys, extras, monitorMenu, settings, $('game'), $('game-menu'), $('widgets-left'), $('widgets-right'), deck, $('toast')]) {
+    el.addEventListener('mousedown', e => { if (!e.target.matches('input[type=range]')) e.preventDefault(); });
   }
 
   let hintTimer = 0;
@@ -481,7 +492,7 @@ window.Touch = (() => {
 
   // `keepBar`: a sub-menu is about to open from the bar.
   function closeMenus(keepBar) {
-    extras.hidden = monitorMenu.hidden = settings.hidden = true;
+    extras.hidden = monitorMenu.hidden = settings.hidden = $('game-menu').hidden = true;
     if (!keepBar) { open = false; updateBar(); }
   }
 
@@ -496,10 +507,17 @@ window.Touch = (() => {
     else { open = true; updateBar(); }
   });
   handle.addEventListener('mousedown', e => e.preventDefault());
+  $('game-button').addEventListener('click', () => { closeMenus(); Game.toggle(); });
   $('kb').addEventListener('click', () => { closeMenus(); if (keyboardOpen()) typing.blur(); else openKeyboard(false); });
 
   $('layout').addEventListener('click', () => {
     closeMenus();
+    if (Game.on) {
+      layout = 'laptop';
+      pref.set('layout', layout);
+      Game.toggle();
+      return;
+    }
     if (extended) { hint('서브 모니터는 전체 화면으로 씁니다'); return; }
     layout = laptop() ? 'full' : 'laptop';
     pref.set('layout', layout);
@@ -571,7 +589,7 @@ window.Touch = (() => {
       if (el.parentElement !== parent) parent.append(el);
       el.hidden = !live || !option(name);
     }
-    floating.hidden = beside || !live || keyboardOpen() || !Object.keys(WIDGETS).some(option);
+    floating.hidden = beside || Game.on || !live || keyboardOpen() || !Object.keys(WIDGETS).some(option);
     watchStats();
     tick();
   }
@@ -710,10 +728,13 @@ window.Touch = (() => {
       hint('서브 모니터를 열지 못했어요');
     } else if (m.t === 'stats') {
       showStats(m);
-    }
+    } else Game.receive(m);
   }
 
+  Game.init({ send, hint, option, toggleMenu, closeMenus, changed: () => { zoom = 1; if (live) relayout(); } });
+
   return {
+    send, option,
     connect(dataChannel) {
       channel = dataChannel;
       channel.addEventListener('message', receive);
@@ -724,6 +745,7 @@ window.Touch = (() => {
         send({ t: 'displays' });
         watching = false;
         watchStats();
+        Game.ready();
       });
     },
     show() {
@@ -736,6 +758,7 @@ window.Touch = (() => {
     },
     hide() {
       live = false;
+      Game.pause();
       extended = false;
       typing.blur();
       closeMenus();

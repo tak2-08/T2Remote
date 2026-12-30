@@ -46,6 +46,8 @@ pub enum Action {
     /// Install or remove the virtual monitor driver (asks for administrator).
     InstallScreen,
     RemoveScreen,
+    /// Install the virtual game controller driver (administrator too).
+    InstallPad,
     /// Pick a folder to share with the tablet.
     ShareFolder,
     /// Notices for the PC user.
@@ -63,6 +65,7 @@ impl Action {
             Action::Quit,
             Action::InstallScreen,
             Action::RemoveScreen,
+            Action::InstallPad,
             Action::ShareFolder,
             Action::Paired,
             Action::Locked,
@@ -182,6 +185,7 @@ fn set_autostart(on: bool) {
 /// ever run as administrator.
 const INSTALL_SCRIPT: &[u8] = include_bytes!("../driver/install-vdd.ps1");
 const REMOVE_SCRIPT: &[u8] = include_bytes!("../driver/uninstall-vdd.ps1");
+const PAD_SCRIPT: &[u8] = include_bytes!("../driver/install-gamepad.ps1");
 
 /// The `driver` folder next to the .exe, if the scripts are there.
 pub fn driver_folder() -> Option<std::path::PathBuf> {
@@ -250,10 +254,10 @@ fn driver(script: &'static str) {
         error_box("driver 폴더가 없어요. 배포 압축 파일의 폴더 구조를 그대로 두고 실행해 주세요.");
         return;
     };
-    let expected = if script.starts_with("install") {
-        INSTALL_SCRIPT
-    } else {
-        REMOVE_SCRIPT
+    let expected = match script {
+        "install-vdd.ps1" => INSTALL_SCRIPT,
+        "install-gamepad.ps1" => PAD_SCRIPT,
+        _ => REMOVE_SCRIPT,
     };
     std::thread::spawn(move || {
         let parameters = wide(&verified_command(&folder.join(script), expected));
@@ -278,11 +282,17 @@ fn driver(script: &'static str) {
             let _ = GetExitCodeProcess(info.hProcess, &mut code);
             let _ = CloseHandle(info.hProcess);
         }
-        // A freshly installed virtual monitor is on the desktop right away.
-        display::reset();
+        if script != "install-gamepad.ps1" {
+            // A freshly installed virtual monitor is on the desktop right away.
+            display::reset();
+        }
         crate::logfile::line(&format!("driver script {script} finished ({code})"));
         if code != 0 {
-            error_box("드라이버 작업을 마치지 못했어요. 로그: C:\\VirtualDisplayDriver\\t2remote-install.log");
+            error_box(if script == "install-gamepad.ps1" {
+                "게임 패드 드라이버를 설치하지 못했어요. 로그: C:\\Windows\\Temp\\t2remote-gamepad.log"
+            } else {
+                "드라이버 작업을 마치지 못했어요. 로그: C:\\VirtualDisplayDriver\\t2remote-install.log"
+            });
         }
     });
 }
@@ -414,7 +424,7 @@ fn menu(window: HWND) {
             let _ = AppendMenuW(menu, flags, action as usize, text);
         };
         item(Action::Open, w!("열기 (QR·PIN)"), false);
-        item(Action::Disconnect, w!("아이폰 연결 끊기"), false);
+        item(Action::Disconnect, w!("태블릿 연결 끊기"), false);
         item(Action::Restart, w!("다시 시작"), false);
         item(Action::Autostart, w!("Windows 시작할 때 자동 실행"), autostart());
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
@@ -471,6 +481,7 @@ fn perform(window: HWND, action: Action) {
         Action::Quit => quit(window),
         Action::InstallScreen => driver("install-vdd.ps1"),
         Action::RemoveScreen => driver("uninstall-vdd.ps1"),
+        Action::InstallPad => driver("install-gamepad.ps1"),
         Action::ShareFolder => pick_folder(tray.app.clone()),
     }
 }

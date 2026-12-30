@@ -28,6 +28,10 @@
       <button class="pill ghost" id="add-folder">폴더 추가</button>
     </div>
     <label class="switch">내 사용자 폴더 전체도 공유 <input type="checkbox" id="share-home"></label>
+    <div class="box" id="pad-box" hidden>
+      <div><b>게임 패드</b><p id="pad-text"></p></div>
+      <button class="pill" id="pad-button">설치</button>
+    </div>
     <div class="box" id="screen-box" hidden>
       <div><b>서브 모니터</b><p id="screen-text"></p></div>
       <span class="row"><button class="pill ghost" id="screen-again" hidden>다시 설치</button><button class="pill" id="screen-button"></button></span>
@@ -41,7 +45,7 @@
   const $ = id => document.getElementById(id);
   const key = /k=([0-9a-f]+)/.exec(location.hash)?.[1] ?? '';
   const control = name => fetch('/control/' + name, { method: 'POST', headers: { 'X-T2Key': key } });
-  let screen = null, busy = 0;
+  let screen = null, busy = 0, padBusy = 0;
 
   async function poll() {
     try {
@@ -58,6 +62,12 @@
       $('share-home').checked = s.share.home;
       showFolders(s.share.folders);
       $('status').textContent = s.connected ? '태블릿이 연결되어 있어요' : '태블릿 카메라로 QR을 찍으세요. 처음 한 번만 필요해요.';
+      $('pad-box').hidden = !s.pad.installed && !s.pad.installable;
+      $('pad-text').textContent = s.pad.installed
+        ? '준비됨. 태블릿의 패드가 게임에 Xbox 컨트롤러로 보여요.'
+        : '태블릿 패드를 Xbox 컨트롤러로 인식시키는 드라이버(ViGEmBus 1.22.0)예요. 설치를 누르면 공식 배포본을 GitHub에서 받아 설치합니다. 관리자 확인창이 떠요. 없어도 키보드·마우스 패드는 쓸 수 있어요.';
+      $('pad-button').hidden = s.pad.installed;
+      $('pad-button').textContent = Date.now() < padBusy ? '진행 중…' : '설치';
       screen = s.screen;
       $('screen-box').hidden = !screen.installed && !screen.installable;
       $('screen-text').textContent = screen.installed
@@ -95,6 +105,7 @@
     busy = Date.now() + 8000;
     control(screen.installed ? 'remove-screen' : 'install-screen');
   });
+  $('pad-button').addEventListener('click', () => { padBusy = Date.now() + 20000; control('install-pad'); });
   $('screen-again').addEventListener('click', () => { busy = Date.now() + 8000; control('install-screen'); });
   for (const button of document.querySelectorAll('[data-do]')) {
     button.addEventListener('click', async () => {

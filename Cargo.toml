@@ -1,6 +1,6 @@
 [package]
 name = "t2remote"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "MIT"
 description = "T2Remote - control your Windows PC from a tablet on the same network"
@@ -24,12 +24,15 @@ time = "0.3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "net", "signal", "fs", "io-util"] }
 tokio-util = { version = "0.7", features = ["io"] }
 unsafe-libopus = "0.2"
+vigem-client = { version = "0.1.4", features = ["unstable_xtarget_notification"] }
 webrtc = "0.17"
 
 [dependencies.windows]
 version = "0.62"
 features = [
     "Foundation",
+    "Wdk_Graphics_Direct3D",
+    "Win32_Media",
     "Graphics_Capture",
     "Graphics_DirectX",
     "Graphics_DirectX_Direct3D11",

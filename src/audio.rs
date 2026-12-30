@@ -1,4 +1,4 @@
-//! What the PC plays (WASAPI loopback) -> Opus, 20 ms packets.
+//! What the PC plays (WASAPI loopback) -> Opus, 10 ms packets.
 
 use std::{
     collections::VecDeque,
@@ -30,10 +30,10 @@ use windows::{
 const RATE: u32 = 48_000;
 const CHANNELS: usize = 2;
 /// Samples per channel in one packet.
-const FRAME: usize = 960;
-pub const PACKET: Duration = Duration::from_millis(20);
+const FRAME: usize = 480;
+pub const PACKET: Duration = Duration::from_millis(10);
 /// Captured sound kept waiting; anything older is dropped to stay in time.
-const BACKLOG: usize = FRAME * CHANNELS * 5;
+const BACKLOG: usize = FRAME * CHANNELS * 6;
 
 /// Shared between the capture thread and viewer sessions.
 pub struct Sound {
@@ -50,7 +50,9 @@ impl Sound {
         let shared = sound.clone();
         thread::Builder::new()
             .name("audio".into())
-            .spawn(move || loop {
+            .spawn(move || {
+                crate::perf::thread(windows::core::w!("Pro Audio"));
+                loop {
                 while shared.listeners.load(Ordering::SeqCst) == 0 {
                     thread::sleep(Duration::from_millis(100));
                 }
@@ -58,6 +60,7 @@ impl Sound {
                     // No output device, or it went away: try again shortly.
                     crate::logfile::line(&format!("audio capture error: {e}"));
                     thread::sleep(Duration::from_secs(3));
+                }
                 }
             })
             .expect("spawn audio thread");

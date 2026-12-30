@@ -79,7 +79,14 @@ static HELD: AtomicBool = AtomicBool::new(false);
 static CURRENT: AtomicU64 = AtomicU64::new(0);
 
 pub fn set_session(session: u64) {
-    CURRENT.store(session, Ordering::SeqCst);
+    // Whatever the last viewer was dragging ends with it.
+    if CURRENT.swap(session, Ordering::SeqCst) != session {
+        release();
+    }
+}
+
+pub fn session() -> u64 {
+    CURRENT.load(Ordering::SeqCst)
 }
 
 #[derive(Clone, Copy)]
@@ -173,7 +180,7 @@ fn pixel(x: f64, y: f64) -> Option<POINT> {
     })
 }
 
-fn send(events: &[INPUT]) {
+pub fn send(events: &[INPUT]) {
     if !events.is_empty() {
         unsafe {
             SendInput(events, std::mem::size_of::<INPUT>() as i32);
@@ -181,7 +188,7 @@ fn send(events: &[INPUT]) {
     }
 }
 
-fn mouse(dx: i32, dy: i32, data: i32, flags: MOUSE_EVENT_FLAGS) -> INPUT {
+pub fn mouse(dx: i32, dy: i32, data: i32, flags: MOUSE_EVENT_FLAGS) -> INPUT {
     INPUT {
         r#type: INPUT_MOUSE,
         Anonymous: INPUT_0 {
@@ -219,7 +226,7 @@ fn move_to(x: f64, y: f64) -> Option<INPUT> {
     ))
 }
 
-fn keyboard(vk: VIRTUAL_KEY, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
+pub fn keyboard(vk: VIRTUAL_KEY, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
     INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {

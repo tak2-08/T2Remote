@@ -254,8 +254,12 @@ pub fn extend(session: u64, width: u32, height: u32) -> bool {
 pub fn show(name: Option<String>) {
     let mut state = STATE.lock().unwrap();
     let virtual_in_use = state.owner.take().is_some();
-    state.target = name.filter(|n| monitors().iter().any(|m| m.attached && !m.virtual_screen && &m.name == n));
-    VERSION.fetch_add(1, Ordering::SeqCst);
+    let target = name.filter(|n| monitors().iter().any(|m| m.attached && !m.virtual_screen && &m.name == n));
+    // Choosing what is already shown must not restart the picture.
+    if virtual_in_use || state.target != target {
+        VERSION.fetch_add(1, Ordering::SeqCst);
+    }
+    state.target = target;
     if virtual_in_use {
         detach();
     }
@@ -282,8 +286,9 @@ pub fn session_ended(session: u64) {
 /// A new viewer starts on the primary monitor without touching the virtual one:
 /// it is either reclaimed by the same tablet or removed after the grace period.
 pub fn session_started() {
-    STATE.lock().unwrap().target = None;
-    VERSION.fetch_add(1, Ordering::SeqCst);
+    if STATE.lock().unwrap().target.take().is_some() {
+        VERSION.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 /// Whether a viewer asked for the virtual monitor. It can also be the primary
